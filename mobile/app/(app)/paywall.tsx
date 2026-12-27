@@ -6,13 +6,14 @@
  * followed by a server entitlement re-sync — the screen never flips the user to
  * premium on its own.
  */
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ErrorBanner, PrimaryButton } from '@/components/ui';
+import { PAYMENTS_ENABLED } from '@/src/features';
 import {
   getPaywallPlans,
   isMockMode,
@@ -22,18 +23,11 @@ import {
 } from '@/src/purchases/purchases';
 import { useEntitlementStore } from '@/src/stores/entitlementStore';
 
+/** Only what Pro actually changes today. */
 const SELLING_POINTS = [
   {
-    title: 'Real-Time Tilt Telemetry',
-    body: 'Live coefficient tracking with predictive fatigue warnings before the streak turns.',
-  },
-  {
-    title: 'Unlimited History & Analytics',
-    body: 'Every match and tilt reading you have ever logged, not just the last ten.',
-  },
-  {
-    title: 'Personalized Cooldown Protocols',
-    body: 'Anti-tilt routines tuned to the patterns in your own sessions.',
+    title: 'Full match history',
+    body: 'Every match you have logged, not just the last ten.',
   },
 ];
 
@@ -52,7 +46,12 @@ function dismiss() {
   }
 }
 
-export default function PaywallScreen() {
+export default function PaywallRoute() {
+  // The layout already leaves the route out; this holds if that guard is lost.
+  return PAYMENTS_ENABLED ? <PaywallScreen /> : <Redirect href="/" />;
+}
+
+function PaywallScreen() {
   const insets = useSafeAreaInsets();
 
   const fetchEntitlements = useEntitlementStore((state) => state.fetchEntitlements);
@@ -197,7 +196,7 @@ export default function PaywallScreen() {
             Unlock TiltGuard Pro
           </Text>
           <Text className="mt-3 text-center text-base leading-6 text-slate-400">
-            Stop the tilt spiral before it costs you the next three matches.
+            Keep your whole match history in view.
           </Text>
         </View>
 

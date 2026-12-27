@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "dependencies": {
     "@microsoft/signalr": "^10.0.0",
+    "@react-native-vector-icons/ionicons": "^14.0.2",
     "expo": "~57.0.34",
     "expo-constants": "~57.0.12",
     "expo-font": "~57.0.0",

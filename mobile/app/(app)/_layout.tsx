@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { BackHandler, View } from 'react-native';
 
 import { ConnectionBanner } from '@/components/ConnectionBanner';
+import { PAYMENTS_ENABLED } from '@/src/features';
 import { useSessionStore } from '@/src/stores/sessionStore';
 
 export const unstable_settings = {
@@ -54,13 +55,16 @@ export default function AppLayout() {
         {/* `cooldown` disables its own swipe, but the whole session flow is one
             card in this stack and could still be swiped away from under it. */}
         <Stack.Screen name="session" options={{ gestureEnabled: !isLocked }} />
-        <Stack.Screen
-          name="paywall"
-          options={{
-            presentation: 'modal',
-            animation: 'slide_from_bottom',
-          }}
-        />
+        {/* With payments off the route does not exist, deep links included. */}
+        <Stack.Protected guard={PAYMENTS_ENABLED}>
+          <Stack.Screen
+            name="paywall"
+            options={{
+              presentation: 'modal',
+              animation: 'slide_from_bottom',
+            }}
+          />
+        </Stack.Protected>
       </Stack>
       <ConnectionBanner />
     </View>

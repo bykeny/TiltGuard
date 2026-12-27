@@ -22,6 +22,7 @@ import type { PremiumStatus } from '@/src/api/entitlements';
 import { toErrorMessage } from '@/src/api/errors';
 import { readIdentity } from '@/src/api/jwt';
 import { GAME_CATALOG, gameLabel, type GameType } from '@/src/api/sessions';
+import { PAYMENTS_ENABLED } from '@/src/features';
 import { useHubStatus, type HubStatus } from '@/src/realtime/tiltHub';
 import { useAuthStore } from '@/src/stores/authStore';
 import { useEntitlementStore } from '@/src/stores/entitlementStore';
@@ -118,7 +119,7 @@ export default function DashboardScreen() {
                   Pro
                 </Text>
               </View>
-            ) : (
+            ) : PAYMENTS_ENABLED ? (
               <Pressable
                 hitSlop={6}
                 accessibilityRole="button"
@@ -129,7 +130,7 @@ export default function DashboardScreen() {
                   Upgrade
                 </Text>
               </Pressable>
-            )}
+            ) : null}
           </View>
         </View>
 

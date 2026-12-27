@@ -37,3 +37,20 @@ export function observeServerDate(dateHeader: string | null, requestStartedAt: n
 export function parseUtc(timestamp: string): number {
   return Date.parse(timestamp.replace(/(\.\d{3})\d+/, '$1'));
 }
+
+/** `mm:ss`, or `h:mm:ss` from an hour on. A dash for anything not a duration. */
+export function formatElapsed(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
+    return '—';
+  }
+
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (value: number) => value.toString().padStart(2, '0');
+
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`;
+}

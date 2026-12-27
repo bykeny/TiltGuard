@@ -22,6 +22,7 @@ export default function SessionLayout() {
           animation: 'fade',
         }}
       />
+      <Stack.Screen name="summary" />
     </Stack>
   );
 }

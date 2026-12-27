@@ -26,32 +26,12 @@ import {
   RISK_PRESENTATION,
   RiskBadge,
 } from '@/components/ui';
-import { parseUtc, serverNow } from '@/src/api/clock';
+import { formatElapsed, parseUtc, serverNow } from '@/src/api/clock';
 import { toErrorMessage } from '@/src/api/errors';
 import { gameLabel, type MatchOutcome, type StrategyType } from '@/src/api/sessions';
 import { useHubStatus } from '@/src/realtime/tiltHub';
 import { useSessionStore } from '@/src/stores/sessionStore';
-
-function formatDuration(startedAt: string | null, now: number): string {
-  if (!startedAt) {
-    return '—';
-  }
-
-  const elapsedMs = now - parseUtc(startedAt);
-  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
-    return '—';
-  }
-
-  const totalSeconds = Math.floor(elapsedMs / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const pad = (value: number) => value.toString().padStart(2, '0');
-
-  return hours > 0
-    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
-    : `${pad(minutes)}:${pad(seconds)}`;
-}
+import type { SummaryParams } from './summary';
 
 /**
  * Dependency-free 0-100 slider: the track measures itself, then taps and drags
@@ -210,14 +190,27 @@ export default function ActiveSessionScreen() {
     return () => clearInterval(interval);
   }, []);
 
-  // No session to show: it was ended here or elsewhere, or this is a deep link.
+  /** Set while this screen ends the session, and then decides where to go. */
+  const isEndingRef = useRef(false);
+  const isMountedRef = useRef(true);
   useEffect(() => {
-    if (!activeSessionId) {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // No session to show: it was ended elsewhere, or this is a deep link.
+  useEffect(() => {
+    if (!activeSessionId && !isEndingRef.current) {
       router.replace('/');
     }
   }, [activeSessionId]);
 
-  const duration = useMemo(() => formatDuration(startedAt, now), [startedAt, now]);
+  const duration = useMemo(
+    () => formatElapsed(startedAt ? now - parseUtc(startedAt) : NaN),
+    [startedAt, now]
+  );
 
   // Derived, not stored: a lock engaging must close the sheet without an
   // effect writing state back into render.
@@ -250,14 +243,38 @@ export default function ActiveSessionScreen() {
 
   const handleEndSession = useCallback(async () => {
     setErrorMessage(null);
+    isEndingRef.current = true;
     try {
-      await endSession(); // the effect above leaves once the session is gone
+      const { endTime, summary } = await endSession();
+      if (isMountedRef.current) {
+        // The store is already empty; these are from the render that ended it.
+        const params: SummaryParams = {
+          gameType: gameType ?? '',
+          startedAt: startedAt ?? '',
+          endTime,
+          matchesPlayed: String(summary.matchesPlayed),
+          wins: String(summary.wins),
+          losses: String(summary.losses),
+          avgPerformanceScore: String(summary.avgPerformanceScore),
+          peakTiltLevel: String(summary.peakTiltLevel),
+          cooldownsTriggered: String(summary.cooldownsTriggered),
+          cooldownsComplied: String(summary.cooldownsComplied),
+        };
+        router.replace({ pathname: '/session/summary', params });
+      }
     } catch (error) {
-      if (useSessionStore.getState().sessionState !== 'CooldownLocked') {
+      isEndingRef.current = false;
+      const state = useSessionStore.getState();
+      // Over after all, e.g. the answer was lost: there is no summary to show.
+      if (!state.activeSessionId) {
+        if (isMountedRef.current) {
+          router.replace('/');
+        }
+      } else if (state.sessionState !== 'CooldownLocked') {
         setErrorMessage(toErrorMessage(error));
       }
     }
-  }, [endSession]);
+  }, [endSession, gameType, startedAt]);
 
   const risk = latestAlert?.riskFlag ?? 'stable';
   const preset = RISK_PRESENTATION[risk];

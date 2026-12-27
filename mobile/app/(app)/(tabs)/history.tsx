@@ -1,80 +1,260 @@
 /**
  * Match history (§7).
  *
- * The history list itself is not built yet. What is wired here is the free-tier
- * boundary: §6.5 truncates history queries to the last 10 matches server-side,
- * so the UI states that limit up front rather than silently showing a short
- * list and letting the user assume matches were lost.
+ * The server applies the free-tier limit; this screen only says so. The list is
+ * reloaded from page one whenever the tab comes into view, so a match logged a
+ * moment ago is there.
  */
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useCallback, useRef, useState } from 'react';
+import { ActivityIndicator, FlatList, RefreshControl, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AmbientGlow } from '@/components/ui';
-import { FREE_HISTORY_LIMIT } from '@/src/api/entitlements';
-import { useEntitlementStore } from '@/src/stores/entitlementStore';
+import { AmbientGlow, ErrorBanner, PrimaryButton } from '@/components/ui';
+import { parseUtc } from '@/src/api/clock';
+import { toErrorMessage } from '@/src/api/errors';
+import { getMatchHistory, type MatchHistoryItem } from '@/src/api/history';
+import { gameLabel } from '@/src/api/sessions';
+import { PAYMENTS_ENABLED } from '@/src/features';
+
+type History = {
+  items: MatchHistoryItem[];
+  page: number;
+  hasMore: boolean;
+  historyLimit: number | null;
+};
+
+function formatTimestamp(loggedAt: string): string {
+  return new Date(parseUtc(loggedAt)).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function MatchRow({ match }: { match: MatchHistoryItem }) {
+  const isWin = match.matchOutcome === 'win';
+  return (
+    <View className="mb-3 rounded-3xl border border-white/5 bg-slate-900/50 p-5">
+      <View className="flex-row items-center justify-between gap-3">
+        <Text className="flex-1 text-base font-semibold text-slate-100" numberOfLines={1}>
+          {gameLabel(match.gameType)}
+        </Text>
+        <View
+          className={`rounded-full border px-3 py-1 ${
+            isWin ? 'border-emerald-400/40 bg-emerald-500/10' : 'border-red-500/40 bg-red-500/10'
+          }`}>
+          <Text
+            className={`text-[11px] font-bold uppercase tracking-wider ${
+              isWin ? 'text-emerald-300' : 'text-red-300'
+            }`}>
+            {isWin ? 'Win' : 'Loss'}
+          </Text>
+        </View>
+      </View>
+
+      <View className="mt-4 flex-row justify-between">
+        <View>
+          <Text className="text-xs uppercase tracking-wider text-slate-600">Performance</Text>
+          <Text className="mt-1 text-lg font-semibold text-slate-200">
+            {Math.round(match.performanceScore)}
+          </Text>
+        </View>
+        <View className="items-end">
+          <Text className="text-xs uppercase tracking-wider text-slate-600">Tilt</Text>
+          <Text
+            accessibilityLabel={`Tilt ${match.preMatchTiltLevel} before, ${match.postMatchTiltLevel} after`}
+            className="mt-1 text-lg font-semibold text-slate-200">
+            {match.preMatchTiltLevel} → {match.postMatchTiltLevel}
+          </Text>
+        </View>
+      </View>
+
+      <Text className="mt-3 text-xs text-slate-500">{formatTimestamp(match.loggedAt)}</Text>
+    </View>
+  );
+}
 
 export default function HistoryScreen() {
   const insets = useSafeAreaInsets();
-  const unlimitedHistory = useEntitlementStore((state) => state.features.unlimitedHistory);
+
+  const [history, setHistory] = useState<History | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [moreErrorMessage, setMoreErrorMessage] = useState<string | null>(null);
+  const [isLoading, setLoading] = useState(true);
+  const [isRefreshing, setRefreshing] = useState(false);
+  const [isLoadingMore, setLoadingMore] = useState(false);
+
+  /** A reload supersedes whatever is still on its way. */
+  const requestId = useRef(0);
+
+  const reload = useCallback(async () => {
+    const id = ++requestId.current;
+    setLoading(true);
+    setLoadingMore(false);
+    setMoreErrorMessage(null);
+
+    try {
+      const response = await getMatchHistory(1);
+      if (id === requestId.current) {
+        setHistory(response);
+        setErrorMessage(null);
+      }
+    } catch (error) {
+      if (id === requestId.current) {
+        setErrorMessage(toErrorMessage(error));
+      }
+    } finally {
+      if (id === requestId.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      void reload();
+    }, [reload])
+  );
+
+  const handleRefresh = () => {
+    setRefreshing(true);
+    void reload();
+  };
+
+  const loadMore = async () => {
+    if (!history) {
+      return;
+    }
+    const id = ++requestId.current;
+    setLoadingMore(true);
+    setMoreErrorMessage(null);
+
+    try {
+      const response = await getMatchHistory(history.page + 1);
+      if (id === requestId.current) {
+        // A match logged since the last page shifts the rows down by one.
+        const seen = new Set(history.items.map((match) => match.matchId));
+        setHistory({
+          ...response,
+          items: [...history.items, ...response.items.filter((match) => !seen.has(match.matchId))],
+        });
+      }
+    } catch (error) {
+      if (id === requestId.current) {
+        setMoreErrorMessage(toErrorMessage(error));
+      }
+    } finally {
+      if (id === requestId.current) {
+        setLoadingMore(false);
+      }
+    }
+  };
+
+  const limit = history?.historyLimit ?? null;
+
+  const header = (
+    <View className="mb-5">
+      <Text className="text-3xl font-bold tracking-tight text-white">History</Text>
+
+      {limit !== null ? (
+        <View className="mt-4 rounded-2xl border border-white/10 bg-white/5 px-4 py-3">
+          <Text className="text-sm leading-5 text-slate-400">
+            The Free plan shows your last {limit} matches.
+          </Text>
+          {PAYMENTS_ENABLED ? (
+            <View className="mt-3">
+              <PrimaryButton
+                label="Unlock full history"
+                tone="ghost"
+                onPress={() => router.push('/paywall')}
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* A failed reload keeps the list already on screen. */}
+      {history && errorMessage ? (
+        <View className="mt-4">
+          <ErrorBanner message={errorMessage} />
+          <PrimaryButton label="Retry" tone="ghost" onPress={handleRefresh} busy={isLoading} />
+        </View>
+      ) : null}
+    </View>
+  );
+
+  let empty;
+  if (history) {
+    empty = (
+      <View className="items-center rounded-3xl border border-white/5 bg-slate-900/50 p-8">
+        <Text className="text-base font-semibold text-slate-200">No matches yet</Text>
+        <Text className="mt-2 text-center text-sm leading-5 text-slate-500">
+          Start a session from the Dashboard and log a match. It will show up here.
+        </Text>
+      </View>
+    );
+  } else if (isLoading) {
+    empty = (
+      <View className="items-center py-16">
+        <ActivityIndicator color="#34d399" />
+        <Text className="mt-3 text-sm text-slate-500">Loading your matches…</Text>
+      </View>
+    );
+  } else {
+    empty = (
+      <View>
+        <ErrorBanner message={errorMessage} />
+        <PrimaryButton label="Retry" onPress={() => void reload()} />
+      </View>
+    );
+  }
 
   return (
     <View className="flex-1 bg-slate-950">
       <StatusBar style="light" />
       <AmbientGlow />
 
-      <ScrollView
-        className="flex-1"
+      <FlatList
+        data={history?.items ?? []}
+        keyExtractor={(match) => match.matchId}
+        renderItem={({ item }) => <MatchRow match={item} />}
+        ListHeaderComponent={header}
+        ListEmptyComponent={empty}
+        ListFooterComponent={
+          history?.hasMore ? (
+            <View className="mt-2">
+              <ErrorBanner message={moreErrorMessage} />
+              <PrimaryButton
+                label={moreErrorMessage ? 'Retry' : 'Load more'}
+                tone="ghost"
+                onPress={() => void loadMore()}
+                busy={isLoadingMore}
+                disabled={isLoading}
+              />
+            </View>
+          ) : null
+        }
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor="#34d399"
+            colors={['#34d399']}
+            progressBackgroundColor="#0f172a"
+            progressViewOffset={insets.top}
+          />
+        }
         contentContainerStyle={{
           paddingTop: insets.top + 24,
           paddingBottom: insets.bottom + 32,
           paddingHorizontal: 24,
         }}
-        showsVerticalScrollIndicator={false}>
-        <Text className="text-3xl font-bold tracking-tight text-white">History</Text>
-        <Text className="mt-3 text-base leading-6 text-slate-400">
-          Every match you log feeds the five-match window the tilt engine scores.
-        </Text>
-
-        {unlimitedHistory ? (
-          <View className="mt-8 rounded-3xl border border-emerald-400/20 bg-emerald-500/5 p-5">
-            <Text className="text-xs font-medium uppercase tracking-widest text-emerald-400/70">
-              Pro · Unlimited history
-            </Text>
-            <Text className="mt-2 text-sm leading-5 text-slate-400">
-              Your full match and tilt archive is retained. The timeline view lands
-              with the analytics slice.
-            </Text>
-          </View>
-        ) : (
-          <View className="mt-8 rounded-3xl border border-amber-400/25 bg-amber-500/[0.07] p-5">
-            <View className="flex-row items-center gap-2">
-              <View className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              <Text className="text-xs font-bold uppercase tracking-widest text-amber-300">
-                Free tier
-              </Text>
-            </View>
-
-            <Text className="mt-3 text-base font-semibold tracking-tight text-slate-100">
-              Last {FREE_HISTORY_LIMIT} matches only
-            </Text>
-            <Text className="mt-2 text-sm leading-5 text-slate-400">
-              Free accounts keep a rolling {FREE_HISTORY_LIMIT}-match window. Pro
-              retains everything and unlocks trend analytics across it.
-            </Text>
-
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => router.push('/paywall')}
-              className="mt-5 h-12 items-center justify-center rounded-2xl bg-amber-500 active:bg-amber-600">
-              <Text className="text-sm font-bold tracking-tight text-amber-950">
-                Unlock unlimited history
-              </Text>
-            </Pressable>
-          </View>
-        )}
-      </ScrollView>
+        showsVerticalScrollIndicator={false}
+      />
     </View>
   );
 }

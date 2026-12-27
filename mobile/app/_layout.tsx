@@ -1,14 +1,12 @@
 import '../global.css';
 
-import { useFonts } from 'expo-font';
-import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import { DarkTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import 'react-native-reanimated';
 
 import { BootSplash } from '@/components/BootSplash';
-import { useColorScheme } from '@/components/useColorScheme';
 import { configurePurchases } from '@/src/purchases/purchases';
 import { useSessionRecovery } from '@/src/realtime/useSessionRecovery';
 import { useAuthStore } from '@/src/stores/authStore';
@@ -24,23 +22,14 @@ export const unstable_settings = {
   anchor: '(auth)',
 };
 
-// Prevent the splash screen from auto-hiding before asset loading is complete.
+// Keep the native splash up until the first screen is ready to replace it.
 SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
-  const [loaded, error] = useFonts({
-    SpaceMono: require('../assets/fonts/SpaceMono-Regular.ttf'),
-  });
-
   const initializeAuth = useAuthStore((state) => state.initializeAuth);
 
-  // Expo Router uses Error Boundaries to catch errors in the navigation tree.
-  useEffect(() => {
-    if (error) throw error;
-  }, [error]);
-
-  // Kick off token hydration as early as possible — it runs in parallel with
-  // font loading and is idempotent across remounts.
+  // Kick off token hydration as early as possible; it is idempotent across
+  // remounts.
   useEffect(() => {
     // Must settle before `identifyUser` runs on hydration; both are idempotent
     // and neither throws, so ordering them here is enough.
@@ -49,20 +38,13 @@ export default function RootLayout() {
   }, [initializeAuth]);
 
   useEffect(() => {
-    if (loaded) {
-      SplashScreen.hideAsync();
-    }
-  }, [loaded]);
-
-  if (!loaded) {
-    return null;
-  }
+    SplashScreen.hideAsync();
+  }, []);
 
   return <RootLayoutNav />;
 }
 
 function RootLayoutNav() {
-  const colorScheme = useColorScheme();
   const isLoading = useAuthStore((state) => state.isLoading);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
 
@@ -80,7 +62,7 @@ function RootLayoutNav() {
   }
 
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+    <ThemeProvider value={DarkTheme}>
       <Stack screenOptions={{ headerShown: false }}>
         {/* Declarative route guards (Expo Router v6). Flipping
             `isAuthenticated` swaps which subtree exists, and the router

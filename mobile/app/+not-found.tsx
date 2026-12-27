@@ -1,40 +1,33 @@
-import { Link, Stack } from 'expo-router';
-import { StyleSheet } from 'react-native';
+import { router, Stack } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { Text, View } from 'react-native';
 
-import { Text, View } from '@/components/Themed';
+import { AmbientGlow, BrandMark, PrimaryButton } from '@/components/ui';
+import { useAuthStore } from '@/src/stores/authStore';
 
 export default function NotFoundScreen() {
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+
   return (
     <>
-      <Stack.Screen options={{ title: 'Oops!' }} />
-      <View style={styles.container}>
-        <Text style={styles.title}>This screen doesn&apos;t exist.</Text>
+      <Stack.Screen options={{ title: 'Not found' }} />
+      <View className="flex-1 items-center justify-center bg-slate-950 px-6">
+        <StatusBar style="light" />
+        <AmbientGlow />
 
-        <Link href="/" style={styles.link}>
-          <Text style={styles.linkText}>Go to home screen!</Text>
-        </Link>
+        <BrandMark />
+        <Text className="mb-8 mt-6 text-center text-xl font-bold tracking-tight text-white">
+          This screen doesn&apos;t exist.
+        </Text>
+
+        <View className="self-stretch">
+          {/* The dashboard is guarded, so a signed-out user goes to login. */}
+          <PrimaryButton
+            label="Go to home screen"
+            onPress={() => router.replace(isAuthenticated ? '/' : '/login')}
+          />
+        </View>
       </View>
     </>
   );
 }
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  title: {
-    fontSize: 20,
-    fontWeight: 'bold',
-  },
-  link: {
-    marginTop: 15,
-    paddingVertical: 15,
-  },
-  linkText: {
-    fontSize: 14,
-    color: '#2e78b7',
-  },
-});
