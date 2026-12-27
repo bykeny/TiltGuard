@@ -1,6 +1,79 @@
-@TiltGuard.API_HostAddress = http://localhost:5191
+# Manual requests against a local API (see README). Run top to bottom: register or
+# log in first, then paste the returned values into the variables below.
+@host = http://localhost:5191
+@accessToken = paste-access-token
+@refreshToken = paste-refresh-token
+@sessionId = paste-session-id
+# Must equal RevenueCat:WebhookAuthHeader in appsettings.Development.json.
+@webhookAuth = paste-webhook-header
 
-GET {{TiltGuard.API_HostAddress}}/weatherforecast/
-Accept: application/json
+GET {{host}}/health
 
 ###
+POST {{host}}/api/v1/auth/register
+Content-Type: application/json
+
+{ "email": "dev@example.com", "password": "Dev-Passw0rd!" }
+
+###
+POST {{host}}/api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "dev@example.com", "password": "Dev-Passw0rd!" }
+
+###
+POST {{host}}/api/v1/auth/refresh
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "refreshToken": "{{refreshToken}}" }
+
+###
+POST {{host}}/api/v1/sessions/start
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "gameType": "cs2" }
+
+###
+GET {{host}}/api/v1/sessions/active
+Authorization: Bearer {{accessToken}}
+
+###
+POST {{host}}/api/v1/matches/log
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "sessionId": "{{sessionId}}",
+  "matchOutcome": "loss",
+  "performanceScore": 40,
+  "preMatchTiltLevel": 2,
+  "postMatchTiltLevel": 4
+}
+
+###
+POST {{host}}/api/v1/sessions/end
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "sessionId": "{{sessionId}}" }
+
+###
+GET {{host}}/api/v1/me/entitlements
+Authorization: Bearer {{accessToken}}
+
+###
+POST {{host}}/api/v1/webhooks/revenuecat
+Authorization: {{webhookAuth}}
+Content-Type: application/json
+
+{
+  "api_version": "1.0",
+  "event": {
+    "id": "local-test-1",
+    "type": "INITIAL_PURCHASE",
+    "app_user_id": "paste-user-id",
+    "entitlement_ids": ["tiltguard_pro"]
+  }
+}

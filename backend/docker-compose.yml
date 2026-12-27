@@ -8,9 +8,16 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: tiltguard_dev
     ports:
-      - "5432:5432"
+      # Host port 5434 stays clear of a locally installed Postgres. If it is taken
+      # too, set TILTGUARD_DB_PORT and change Port= in appsettings.Development.json.
+      - "${TILTGUARD_DB_PORT:-5434}:5432"
     volumes:
       - tiltguard-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tiltguard_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   tiltguard-db-data:

@@ -223,10 +223,21 @@ cd TiltGuard
 
 ```bash
 cd backend
-docker compose up -d
+docker compose up -d --wait
 ```
 
-This starts a PostgreSQL 16 container on `localhost:5432` with the credentials configured in `docker-compose.yml` (`postgres`/`postgres`, database `tiltguard_dev`).
+This starts a PostgreSQL 16 container on `localhost:5434` with the credentials configured in `docker-compose.yml` (`postgres`/`postgres`, database `tiltguard_dev`).
+
+If port 5434 is already in use, set `TILTGUARD_DB_PORT` (in your shell, or in an untracked `backend/.env` file) and use the same port in the connection string below.
+
+Then create your local settings file from the template:
+
+```bash
+# From the backend/ directory
+cp TiltGuard.API/appsettings.Development.json.example TiltGuard.API/appsettings.Development.json
+```
+
+Replace `Jwt:Secret` with the output of `openssl rand -base64 32` (the API cannot issue tokens with the placeholder). Replace `RevenueCat:WebhookAuthHeader` with any string. The filled-in file is git-ignored; never commit it.
 
 ### 3. Apply Database Migrations
 
@@ -279,7 +290,7 @@ EXPO_PUBLIC_API_URL=http://192.168.x.x:5191 npx expo start
 {
   "ConnectionStrings": {
     // Matches the Docker Compose dev service credentials
-    "TiltGuard": "Host=localhost;Port=5432;Database=tiltguard_dev;Username=postgres;Password=postgres"
+    "TiltGuard": "Host=localhost;Port=5434;Database=tiltguard_dev;Username=postgres;Password=postgres"
   },
 
   "Jwt": {
@@ -423,7 +434,7 @@ TiltGuard/
 ├── .github/workflows/
 │   └── ci-cd.yml                      # GitHub Actions: build, lint, Docker smoke, deploy
 ├── backend/
-│   ├── docker-compose.yml             # Dev: PostgreSQL 16 on localhost:5432
+│   ├── docker-compose.yml             # Dev: PostgreSQL 16 on localhost:5434
 │   ├── docker-compose.prod.yml        # Prod: API + DB, health checks, non-root
 │   ├── .env.prod.example              # Production env template (API secrets)
 │   ├── .env.prod.db.example           # Production env template (DB credentials)

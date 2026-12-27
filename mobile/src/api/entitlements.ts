@@ -16,14 +16,11 @@ export type EntitlementFeatures = {
   advancedAnalytics: boolean;
 };
 
-export type EntitlementsResponse = {
+type EntitlementsResponse = {
   premiumStatus: PremiumStatus;
   entitlements: string[];
   features: EntitlementFeatures;
 };
-
-/** The entitlement identifier RevenueCat grants for a paid subscription (§6.1). */
-export const PRO_ENTITLEMENT_ID = 'tiltguard_pro';
 
 /** Free-tier history cap enforced server-side (§6.5); mirrored here for copy. */
 export const FREE_HISTORY_LIMIT = 10;

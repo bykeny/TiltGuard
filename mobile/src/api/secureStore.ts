@@ -5,16 +5,15 @@
  * APIs. Android persists through SharedPreferences encrypted by the Android
  * Keystore; iOS uses Keychain Services.
  *
- * Every operation is fail-soft: SecureStore is unavailable on web and can
- * legitimately reject on device (keystore invalidated after a biometric
- * change, storage pressure). Callers get `null` / a boolean instead of an
+ * Every operation is fail-soft: SecureStore can legitimately reject on device
+ * (keystore invalidated after a biometric change, storage pressure). Callers get `null` / a boolean instead of an
  * exception, so a storage fault degrades to "logged out" rather than a crash.
  */
 import * as SecureStore from 'expo-secure-store';
 
 /** Keys must match `[A-Za-z0-9._-]+` to be valid SecureStore identifiers. */
-export const ACCESS_TOKEN_KEY = 'tiltguard.accessToken';
-export const REFRESH_TOKEN_KEY = 'tiltguard.refreshToken';
+const ACCESS_TOKEN_KEY = 'tiltguard.accessToken';
+const REFRESH_TOKEN_KEY = 'tiltguard.refreshToken';
 
 /**
  * Scopes our entries into a dedicated iOS keychain service so they can be
@@ -60,32 +59,22 @@ async function deleteItem(key: string): Promise<boolean> {
   }
 }
 
-/** True on devices where the OS keystore is actually reachable (iOS/Android). */
-export async function isSecureStoreAvailable(): Promise<boolean> {
-  try {
-    return await SecureStore.isAvailableAsync();
-  } catch (error) {
-    logFailure('availability check', '-', error);
-    return false;
-  }
-}
+const getAccessToken = (): Promise<string | null> => getItem(ACCESS_TOKEN_KEY);
 
-export const getAccessToken = (): Promise<string | null> => getItem(ACCESS_TOKEN_KEY);
-
-export const setAccessToken = (token: string): Promise<boolean> =>
+const setAccessToken = (token: string): Promise<boolean> =>
   setItem(ACCESS_TOKEN_KEY, token);
 
-export const deleteAccessToken = (): Promise<boolean> => deleteItem(ACCESS_TOKEN_KEY);
+const deleteAccessToken = (): Promise<boolean> => deleteItem(ACCESS_TOKEN_KEY);
 
 export const getRefreshToken = (): Promise<string | null> => getItem(REFRESH_TOKEN_KEY);
 
-export const setRefreshToken = (token: string): Promise<boolean> =>
+const setRefreshToken = (token: string): Promise<boolean> =>
   setItem(REFRESH_TOKEN_KEY, token);
 
-export const deleteRefreshToken = (): Promise<boolean> => deleteItem(REFRESH_TOKEN_KEY);
+const deleteRefreshToken = (): Promise<boolean> => deleteItem(REFRESH_TOKEN_KEY);
 
 /** A stored token pair; either half may be missing after a partial write. */
-export type StoredTokenPair = {
+type StoredTokenPair = {
   accessToken: string | null;
   refreshToken: string | null;
 };

@@ -1,0 +1,16 @@
+{
+  "ConnectionStrings": {
+    "TiltGuard": "Host=localhost;Port=5434;Database=tiltguard_dev;Username=postgres;Password=postgres"
+  },
+  "Jwt": {
+    "Secret": "<base64-encoded-32-byte-key>",
+    "Issuer": "https://api.tiltguard.app",
+    "Audience": "tiltguard-mobile",
+    "AccessTokenLifetimeMinutes": 15,
+    "RefreshTokenLifetimeDays": 7
+  },
+  "RevenueCat": {
+    "WebhookAuthHeader": "<any-value-for-local-webhook-tests>",
+    "EntitlementId": "tiltguard_pro"
+  }
+}

@@ -56,7 +56,7 @@ builder.Services.AddScoped<ITiltCalculationEngine, TiltCalculationEngine>();
 builder.Services.AddScoped<ISessionService, SessionService>();
 builder.Services.AddHostedService<CooldownWatchdog>();
 
-builder.Services.AddSignalR().AddMessagePackProtocol();
+builder.Services.AddSignalR();
 
 // Liveness only, by design: an empty check set reports Healthy whenever the
 // process can serve a request. Deliberately *not* wired to the database - the
