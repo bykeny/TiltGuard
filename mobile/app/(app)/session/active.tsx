@@ -2,8 +2,8 @@
  * Live session screen (§3.5, §3.6, §7).
  *
  * The state machine is server-authoritative: this screen renders whatever the
- * session store holds and reacts when it flips to `CooldownLocked`, whether
- * that came from the REST evaluation or a hub push.
+ * session store holds. When that becomes `CooldownLocked` the parent layout moves
+ * to the cooldown screen; when the session is gone this screen steps aside.
  */
 import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -26,9 +26,10 @@ import {
   RISK_PRESENTATION,
   RiskBadge,
 } from '@/components/ui';
+import { parseUtc, serverNow } from '@/src/api/clock';
 import { toErrorMessage } from '@/src/api/errors';
-import { gameLabel, type MatchOutcome } from '@/src/api/sessions';
-import { tiltHub, useHubStatus } from '@/src/realtime/tiltHub';
+import { gameLabel, type MatchOutcome, type StrategyType } from '@/src/api/sessions';
+import { useHubStatus } from '@/src/realtime/tiltHub';
 import { useSessionStore } from '@/src/stores/sessionStore';
 
 function formatDuration(startedAt: string | null, now: number): string {
@@ -36,7 +37,7 @@ function formatDuration(startedAt: string | null, now: number): string {
     return '—';
   }
 
-  const elapsedMs = now - new Date(startedAt).getTime();
+  const elapsedMs = now - parseUtc(startedAt);
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
     return '—';
   }
@@ -149,6 +150,34 @@ function TiltScale({
   );
 }
 
+const ADVICE_COPY: Record<StrategyType, string> = {
+  breathing: 'slow breathing',
+  stretching: 'stretching',
+  hydration: 'water and a walk',
+};
+
+/** Critical-tier advice. Nothing is locked; the user decides. */
+function AdviceCard({
+  strategyType,
+  durationSeconds,
+}: {
+  strategyType: StrategyType;
+  durationSeconds: number;
+}) {
+  const minutes = Math.max(1, Math.round(durationSeconds / 60));
+  return (
+    <View className="mt-4 rounded-3xl border border-risk-critical/30 bg-risk-critical/10 p-5">
+      <Text className="text-xs font-medium uppercase tracking-widest text-risk-critical">
+        Break recommended
+      </Text>
+      <Text className="mt-2 text-sm leading-5 text-slate-300">
+        You are close to tilting. Take {minutes} {minutes === 1 ? 'minute' : 'minutes'} for{' '}
+        {ADVICE_COPY[strategyType]} before the next match. This one is optional.
+      </Text>
+    </View>
+  );
+}
+
 export default function ActiveSessionScreen() {
   const insets = useSafeAreaInsets();
 
@@ -161,10 +190,12 @@ export default function ActiveSessionScreen() {
   const logMatch = useSessionStore((state) => state.logMatch);
   const endSession = useSessionStore((state) => state.endSession);
   const startedAt = useSessionStore((state) => state.startedAt);
+  const pendingMatch = useSessionStore((state) => state.pendingMatch);
+  const discardPendingMatch = useSessionStore((state) => state.discardPendingMatch);
 
   const hubStatus = useHubStatus((state) => state.status);
 
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(serverNow);
   const [isSheetRequested, setSheetRequested] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -175,19 +206,11 @@ export default function ActiveSessionScreen() {
 
   // One shared ticker drives the duration readout.
   useEffect(() => {
-    const interval = setInterval(() => setNow(Date.now()), 1000);
+    const interval = setInterval(() => setNow(serverNow()), 1000);
     return () => clearInterval(interval);
   }, []);
 
-  // The lock can engage from either input path; this is the single place that
-  // reacts to it, so REST and hub pushes converge on one navigation.
-  useEffect(() => {
-    if (sessionState === 'CooldownLocked') {
-      router.replace('/session/cooldown');
-    }
-  }, [sessionState]);
-
-  // Guard against landing here with no session (deep link, or after an end).
+  // No session to show: it was ended here or elsewhere, or this is a deep link.
   useEffect(() => {
     if (!activeSessionId) {
       router.replace('/');
@@ -200,45 +223,46 @@ export default function ActiveSessionScreen() {
   // effect writing state back into render.
   const isSheetOpen = isSheetRequested && sessionState !== 'CooldownLocked';
 
-  const handleLogMatch = useCallback(async () => {
+  // A match that may or may not have reached the server is shown as it was sent
+  // and cannot be edited: the retry repeats it exactly.
+  const isUnconfirmed = pendingMatch !== null && !isBusy;
+  const isFormLocked = pendingMatch !== null || isBusy;
+  const form = pendingMatch?.draft ?? {
+    matchOutcome: outcome,
+    performanceScore,
+    preMatchTiltLevel: preTilt,
+    postMatchTiltLevel: postTilt,
+  };
+
+  const handleLogMatch = async () => {
     setErrorMessage(null);
     try {
-      await logMatch({
-        matchOutcome: outcome,
-        performanceScore,
-        preMatchTiltLevel: preTilt,
-        postMatchTiltLevel: postTilt,
-      });
+      await logMatch(form);
       setSheetRequested(false);
     } catch (error) {
-      // A 423 already flipped the store to CooldownLocked; the effect above
-      // takes over, so only non-lock failures need to be shown here.
+      // After a 423 the store is locked and the cooldown screen takes over, so
+      // only non-lock failures need to be shown here.
       if (useSessionStore.getState().sessionState !== 'CooldownLocked') {
         setErrorMessage(toErrorMessage(error));
       }
     }
-  }, [logMatch, outcome, performanceScore, preTilt, postTilt]);
+  };
 
   const handleEndSession = useCallback(async () => {
     setErrorMessage(null);
-    const sessionId = activeSessionId;
-
     try {
-      await endSession();
-      if (sessionId) {
-        await tiltHub.leaveSession(sessionId);
-      }
-      await tiltHub.stop();
-      router.replace('/');
+      await endSession(); // the effect above leaves once the session is gone
     } catch (error) {
       if (useSessionStore.getState().sessionState !== 'CooldownLocked') {
         setErrorMessage(toErrorMessage(error));
       }
     }
-  }, [activeSessionId, endSession]);
+  }, [endSession]);
 
   const risk = latestAlert?.riskFlag ?? 'stable';
   const preset = RISK_PRESENTATION[risk];
+  const action = latestAlert?.recommendedCooldownAction;
+  const advice = action && action.cooldownId === null ? action : null;
 
   return (
     <View className="flex-1 bg-slate-950">
@@ -317,13 +341,20 @@ export default function ActiveSessionScreen() {
           </View>
         </View>
 
+        {advice ? (
+          <AdviceCard
+            strategyType={advice.strategyType}
+            durationSeconds={advice.durationSeconds}
+          />
+        ) : null}
+
         <View className="mt-6">
-          <ErrorBanner message={errorMessage} />
+          <ErrorBanner message={isSheetOpen ? null : errorMessage} />
         </View>
 
         <View className="mt-2 gap-3">
           <PrimaryButton
-            label="Log match"
+            label={isUnconfirmed ? 'Retry unsaved match' : 'Log match'}
             onPress={() => setSheetRequested(true)}
             disabled={sessionState === 'CooldownLocked'}
           />
@@ -366,13 +397,26 @@ export default function ActiveSessionScreen() {
                 </Pressable>
               </View>
 
+              {isUnconfirmed ? (
+                <View className="mt-5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-3">
+                  <Text className="text-sm leading-5 text-amber-200">
+                    We could not confirm this match was saved. Retrying is safe: it is never
+                    counted twice.
+                  </Text>
+                </View>
+              ) : (
+                <View className={errorMessage ? 'mt-5' : ''}>
+                  <ErrorBanner message={errorMessage} />
+                </View>
+              )}
+
               {/* Outcome */}
               <Text className="mb-2 mt-6 text-xs font-medium uppercase tracking-widest text-slate-500">
                 Outcome
               </Text>
               <View className="flex-row gap-3">
                 {(['win', 'loss'] as MatchOutcome[]).map((option) => {
-                  const isSelected = option === outcome;
+                  const isSelected = option === form.matchOutcome;
                   const selectedTone =
                     option === 'win'
                       ? 'border-emerald-400/60 bg-emerald-500/15'
@@ -383,6 +427,7 @@ export default function ActiveSessionScreen() {
                   return (
                     <Pressable
                       key={option}
+                      disabled={isFormLocked}
                       accessibilityRole="button"
                       accessibilityState={{ selected: isSelected }}
                       onPress={() => setOutcome(option)}
@@ -408,35 +453,49 @@ export default function ActiveSessionScreen() {
                   Performance
                 </Text>
                 <Text className="text-sm font-semibold tabular-nums text-slate-200">
-                  {performanceScore}
+                  {form.performanceScore}
                 </Text>
               </View>
               <ScoreSlider
-                value={performanceScore}
+                value={form.performanceScore}
                 onChange={setPerformanceScore}
-                disabled={isBusy}
+                disabled={isFormLocked}
               />
 
               <View className="mt-6">
                 <TiltScale
                   label="Pre-match tilt"
-                  value={preTilt}
+                  value={form.preMatchTiltLevel}
                   onChange={setPreTilt}
-                  disabled={isBusy}
+                  disabled={isFormLocked}
                 />
               </View>
 
               <View className="mt-6">
                 <TiltScale
                   label="Post-match tilt"
-                  value={postTilt}
+                  value={form.postMatchTiltLevel}
                   onChange={setPostTilt}
-                  disabled={isBusy}
+                  disabled={isFormLocked}
                 />
               </View>
 
-              <View className="mt-8">
-                <PrimaryButton label="Submit match" onPress={handleLogMatch} busy={isBusy} />
+              <View className="mt-8 gap-3">
+                <PrimaryButton
+                  label={isUnconfirmed ? 'Retry' : 'Submit match'}
+                  onPress={handleLogMatch}
+                  busy={isBusy}
+                />
+                {isUnconfirmed ? (
+                  <PrimaryButton
+                    label="Discard and enter a new match"
+                    tone="ghost"
+                    onPress={() => {
+                      setErrorMessage(null);
+                      discardPendingMatch();
+                    }}
+                  />
+                ) : null}
               </View>
             </View>
           </KeyboardAvoidingView>

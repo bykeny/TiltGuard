@@ -3,69 +3,38 @@
  *
  * Access tokens live 15 minutes (`JwtOptions.AccessTokenLifetimeMinutes`) while
  * a gaming session runs for hours, so silent rotation is what keeps a session
- * alive rather than a nicety. Concurrent 401s collapse onto a single in-flight
- * refresh — otherwise two parallel calls would each rotate, and the second
- * rotation would invalidate the first, tripping server-side reuse detection
- * (§1.3.4) and globally logging the user out.
+ * alive rather than a nicety. The rotation itself lives in `authStore`, where
+ * every caller shares a single in-flight refresh — two parallel rotations would
+ * trip server-side reuse detection (§1.3.4) and sign the user out everywhere.
  */
 import { API_V1_URL } from './config';
 import { ApiError } from './errors';
 import { requestJson, type HttpResult, type RequestOptions } from './http';
-import { refresh as refreshRequest } from './auth';
-import { getRefreshToken } from './secureStore';
-import { useAuthStore } from '@/src/stores/authStore';
-
-/** The single in-flight rotation, shared by every caller that hits a 401. */
-let inFlightRefresh: Promise<string | null> | null = null;
+import { isAccessTokenUsable } from './jwt';
+import { getAuthEpoch, useAuthStore } from '@/src/stores/authStore';
 
 /**
- * Rotates the token pair exactly once per burst.
+ * Returns an access token that is not about to expire, refreshing first if
+ * needed. For the SignalR `accessTokenFactory`, which cannot retry a 401 itself.
  *
- * Resolves with the new access token, or `null` when the refresh token is
- * missing/rejected — in which case the session is over and the store is
- * cleared, which drops the route guard back to `(auth)`.
+ * `rejectedToken` is one the server has already refused, whatever its `exp`
+ * says. Throws `ApiError` when no usable token can be had right now.
  */
-async function rotateTokens(): Promise<string | null> {
-  if (inFlightRefresh) {
-    return inFlightRefresh;
-  }
-
-  inFlightRefresh = (async () => {
-    try {
-      const storedRefreshToken = await getRefreshToken();
-      if (!storedRefreshToken) {
-        await useAuthStore.getState().logout();
-        return null;
-      }
-
-      const expiredAccessToken = useAuthStore.getState().accessToken;
-      const rotated = await refreshRequest(storedRefreshToken, expiredAccessToken);
-
-      // Persists the rotated pair and keeps `isAuthenticated` true.
-      await useAuthStore.getState().login(rotated.accessToken, rotated.refreshToken);
-      return rotated.accessToken;
-    } catch (error) {
-      console.warn('[api] token refresh failed; signing out:', error);
-      await useAuthStore.getState().logout();
-      return null;
-    } finally {
-      inFlightRefresh = null;
-    }
-  })();
-
-  return inFlightRefresh;
-}
-
-/**
- * Returns a usable access token, rotating first if the current one is expired.
- * Used by the SignalR `accessTokenFactory`, which cannot retry a 401 itself.
- */
-export async function ensureFreshAccessToken(): Promise<string | null> {
-  const { accessToken } = useAuthStore.getState();
-  if (accessToken) {
+export async function getFreshAccessToken(rejectedToken: string | null = null): Promise<string> {
+  const { accessToken, refreshSession } = useAuthStore.getState();
+  if (isAccessTokenUsable(accessToken) && accessToken !== rejectedToken) {
     return accessToken;
   }
-  return rotateTokens();
+
+  const outcome = await refreshSession();
+  switch (outcome.status) {
+    case 'refreshed':
+      return outcome.accessToken;
+    case 'unavailable':
+      throw outcome.error;
+    case 'signedOut':
+      throw new ApiError('TOKEN_EXPIRED', 'You have been signed out.', 401);
+  }
 }
 
 function withBearer(
@@ -92,23 +61,34 @@ export async function apiFetch<T>(
 ): Promise<HttpResult<T>> {
   const url = `${API_V1_URL}${path}`;
   const token = useAuthStore.getState().accessToken;
+  const epoch = getAuthEpoch();
 
   try {
     return await requestJson<T>(url, withBearer(options, token));
   } catch (error) {
     const isExpiredAuth = error instanceof ApiError && error.status === 401;
-    if (!isExpiredAuth) {
+    if (!isExpiredAuth || epoch !== getAuthEpoch()) {
       throw error;
     }
 
-    const rotatedToken = await rotateTokens();
-    if (!rotatedToken) {
-      throw error;
+    // Another request may have rotated the pair while this one was in flight.
+    const { accessToken: current, refreshSession } = useAuthStore.getState();
+    let freshToken = current !== token ? current : null;
+    if (!freshToken) {
+      const outcome = await refreshSession();
+      if (outcome.status === 'unavailable') {
+        // Not the 401: the user is still signed in, the server is just away.
+        throw outcome.error;
+      }
+      if (outcome.status === 'signedOut') {
+        throw error;
+      }
+      freshToken = outcome.accessToken;
     }
 
     // Exactly one retry: a second 401 means the fresh token is being rejected
     // for a reason rotation cannot fix, so surface it instead of looping.
-    return requestJson<T>(url, withBearer(options, rotatedToken));
+    return requestJson<T>(url, withBearer(options, freshToken));
   }
 }
 

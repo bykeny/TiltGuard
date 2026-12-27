@@ -1,8 +1,8 @@
 /**
  * Dashboard (§7): user status, game picker, and the session entry point.
  *
- * "Start Session" is the composition point for the whole realtime flow —
- * REST start, hub connect, group join, then navigate.
+ * Starting a session only opens it and navigates; `useSessionRecovery` connects
+ * the hub as soon as the store holds one.
  */
 import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -22,7 +22,7 @@ import type { PremiumStatus } from '@/src/api/entitlements';
 import { toErrorMessage } from '@/src/api/errors';
 import { readIdentity } from '@/src/api/jwt';
 import { GAME_CATALOG, gameLabel, type GameType } from '@/src/api/sessions';
-import { tiltHub, useHubStatus } from '@/src/realtime/tiltHub';
+import { useHubStatus, type HubStatus } from '@/src/realtime/tiltHub';
 import { useAuthStore } from '@/src/stores/authStore';
 import { useEntitlementStore } from '@/src/stores/entitlementStore';
 import { useSessionStore } from '@/src/stores/sessionStore';
@@ -34,12 +34,15 @@ const PREMIUM_STATUS_LABELS: Record<PremiumStatus, string> = {
   expired: 'Expired',
 };
 
-const HUB_STATUS_COPY: Record<string, { label: string; dot: string }> = {
+const HUB_STATUS_COPY: Record<HubStatus, { label: string; dot: string }> = {
   connected: { label: 'Live', dot: 'bg-emerald-400' },
   connecting: { label: 'Connecting', dot: 'bg-amber-400' },
   reconnecting: { label: 'Reconnecting', dot: 'bg-amber-400' },
   disconnected: { label: 'Offline', dot: 'bg-slate-600' },
 };
+
+/** Without a session the hub is down on purpose, which is not "offline". */
+const NO_SESSION_COPY = { label: 'No session', dot: 'bg-slate-600' };
 
 export default function DashboardScreen() {
   const insets = useSafeAreaInsets();
@@ -66,21 +69,14 @@ export default function DashboardScreen() {
     setErrorMessage(null);
 
     try {
-      // A 409 is absorbed by the store, which adopts the live session instead.
+      // A 409 is absorbed by the store, which loads the open session instead.
       await startSession(selectedGame);
 
-      const sessionId = useSessionStore.getState().activeSessionId;
-      if (!sessionId) {
-        setErrorMessage('Could not open a session. Please try again.');
-        return;
+      // A resumed session may be locked, and then the layout has already moved
+      // to the cooldown screen.
+      if (useSessionStore.getState().sessionState !== 'CooldownLocked') {
+        router.push('/session/active');
       }
-
-      // Realtime is best-effort: `start` swallows its own failures so a hub
-      // outage cannot block a session the server already opened.
-      await tiltHub.start();
-      await tiltHub.joinSession(sessionId);
-
-      router.push('/session/active');
     } catch (error) {
       setErrorMessage(toErrorMessage(error));
     }
@@ -90,7 +86,7 @@ export default function DashboardScreen() {
     router.push('/session/active');
   }, []);
 
-  const status = HUB_STATUS_COPY[hubStatus] ?? HUB_STATUS_COPY.disconnected;
+  const status = activeSessionId ? HUB_STATUS_COPY[hubStatus] : NO_SESSION_COPY;
 
   return (
     <View className="flex-1 bg-slate-950">

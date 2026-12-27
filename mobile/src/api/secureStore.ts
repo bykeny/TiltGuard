@@ -66,7 +66,7 @@ const setAccessToken = (token: string): Promise<boolean> =>
 
 const deleteAccessToken = (): Promise<boolean> => deleteItem(ACCESS_TOKEN_KEY);
 
-export const getRefreshToken = (): Promise<string | null> => getItem(REFRESH_TOKEN_KEY);
+const getRefreshToken = (): Promise<string | null> => getItem(REFRESH_TOKEN_KEY);
 
 const setRefreshToken = (token: string): Promise<boolean> =>
   setItem(REFRESH_TOKEN_KEY, token);
@@ -88,16 +88,20 @@ export async function getTokenPair(): Promise<StoredTokenPair> {
   return { accessToken, refreshToken };
 }
 
-/** Persists both tokens. Returns `false` if either half failed to store. */
+/**
+ * Persists both tokens. Returns `false` if either half failed to store.
+ *
+ * Refresh token first: if the app dies between the writes, a new refresh token
+ * with the old access token can still be refreshed, while the reverse would
+ * present a spent refresh token and be revoked as reuse.
+ */
 export async function setTokenPair(
   accessToken: string,
   refreshToken: string
 ): Promise<boolean> {
-  const results = await Promise.all([
-    setAccessToken(accessToken),
-    setRefreshToken(refreshToken),
-  ]);
-  return results.every(Boolean);
+  const refreshStored = await setRefreshToken(refreshToken);
+  const accessStored = await setAccessToken(accessToken);
+  return refreshStored && accessStored;
 }
 
 /** Clears both tokens. Returns `false` if either half failed to clear. */

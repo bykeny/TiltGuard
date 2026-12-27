@@ -5,11 +5,6 @@
 /**
  * Error `code` registry from §3, plus transport-level codes the server never
  * sends.
- *
- * `COOLDOWN_ACTIVE` is what the running backend actually emits for the 423
- * (SessionService flags the deviation from the spec's `COOLDOWN_LOCK_ACTIVE`
- * in a comment); both are listed so the client keeps working whichever way
- * that reconciliation lands.
  */
 export type ApiErrorCode =
   | 'VALIDATION_FAILED'
@@ -20,7 +15,6 @@ export type ApiErrorCode =
   | 'NOT_FOUND'
   | 'SESSION_ALREADY_ACTIVE'
   | 'EMAIL_TAKEN'
-  | 'COOLDOWN_ACTIVE'
   | 'COOLDOWN_LOCK_ACTIVE'
   | 'RATE_LIMITED'
   | 'NETWORK_UNAVAILABLE'
@@ -35,7 +29,6 @@ const KNOWN_CODES = new Set<string>([
   'NOT_FOUND',
   'SESSION_ALREADY_ACTIVE',
   'EMAIL_TAKEN',
-  'COOLDOWN_ACTIVE',
   'COOLDOWN_LOCK_ACTIVE',
   'RATE_LIMITED',
 ]);
@@ -68,13 +61,16 @@ export class ApiError extends Error {
   readonly status: number;
   readonly traceId?: string;
   readonly details?: unknown;
+  /** From `Retry-After`, when the server sent one (429, 503). */
+  readonly retryAfterMs?: number;
 
   constructor(
     code: ApiErrorCode,
     message: string,
     status: number,
     traceId?: string,
-    details?: unknown
+    details?: unknown,
+    retryAfterMs?: number
   ) {
     super(message);
     this.name = 'ApiError';
@@ -82,14 +78,20 @@ export class ApiError extends Error {
     this.status = status;
     this.traceId = traceId;
     this.details = details;
+    this.retryAfterMs = retryAfterMs;
   }
 
-  /** True for both spellings of the 423 cooldown lock. */
   get isCooldownLock(): boolean {
+    return this.status === 423 || this.code === 'COOLDOWN_LOCK_ACTIVE';
+  }
+
+  /**
+   * True when the same request may succeed later: it never arrived, its answer
+   * was lost, or the server was busy. Nothing has been decided about it.
+   */
+  get isTransient(): boolean {
     return (
-      this.status === 423 ||
-      this.code === 'COOLDOWN_ACTIVE' ||
-      this.code === 'COOLDOWN_LOCK_ACTIVE'
+      this.status === 0 || this.status === 408 || this.status === 429 || this.status >= 500
     );
   }
 }
@@ -106,23 +108,21 @@ function readString(details: unknown, key: string): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-/**
- * §3.4: a 409 carries the existing session id so the client can resume rather
- * than dead-end the user.
- */
-export function readActiveSessionId(error: ApiError): string | null {
-  return readString(error.details, 'activeSessionId');
-}
-
-/** The 423 body carries the lock's id and wall-clock expiry. */
+/** The 423 body identifies the lock and its deadlines, but not its strategy or start. */
 export function readCooldownLock(error: ApiError): {
-  cooldownId: string | null;
-  lockExpiresAtUtc: string | null;
-} {
-  return {
-    cooldownId: readString(error.details, 'cooldownId'),
-    lockExpiresAtUtc: readString(error.details, 'lockExpiresAtUtc'),
-  };
+  cooldownId: string;
+  unlockAtUtc: string;
+  lockExpiresAtUtc: string;
+  autoReleaseAtUtc: string;
+} | null {
+  const cooldownId = readString(error.details, 'cooldownId');
+  const unlockAtUtc = readString(error.details, 'unlockAtUtc');
+  const lockExpiresAtUtc = readString(error.details, 'lockExpiresAtUtc');
+  const autoReleaseAtUtc = readString(error.details, 'autoReleaseAtUtc');
+
+  return cooldownId && unlockAtUtc && lockExpiresAtUtc && autoReleaseAtUtc
+    ? { cooldownId, unlockAtUtc, lockExpiresAtUtc, autoReleaseAtUtc }
+    : null;
 }
 
 /** Flattens `VALIDATION_FAILED` details into one line of user-facing copy. */
@@ -144,7 +144,7 @@ export function readValidationMessage(error: ApiError): string | null {
 }
 
 /** Builds an `ApiError` from a non-2xx status and its (possibly absent) body. */
-export function toApiError(status: number, body: unknown): ApiError {
+export function toApiError(status: number, body: unknown, retryAfterMs?: number): ApiError {
   const envelope = (body ?? {}) as ErrorEnvelope;
   const rawCode = envelope.error?.code ?? '';
   const code: ApiErrorCode = KNOWN_CODES.has(rawCode)
@@ -153,7 +153,14 @@ export function toApiError(status: number, body: unknown): ApiError {
   const message =
     envelope.error?.message ?? FALLBACK_MESSAGES[code] ?? FALLBACK_MESSAGES.UNKNOWN!;
 
-  return new ApiError(code, message, status, envelope.error?.traceId, envelope.error?.details);
+  return new ApiError(
+    code,
+    message,
+    status,
+    envelope.error?.traceId,
+    envelope.error?.details,
+    retryAfterMs
+  );
 }
 
 /** The error shown when `fetch` itself never reached the server. */

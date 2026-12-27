@@ -6,7 +6,9 @@
  * `RiskFlag`, which is API/hub-only and camelCase — see the backend's
  * `ApiEnumMapping`.
  */
-import { apiPost } from './client';
+import { apiGet, apiPost } from './client';
+import { parseUtc } from './clock';
+import { networkError } from './errors';
 
 export type GameType =
   | 'cs2'
@@ -73,22 +75,24 @@ export type SessionEndResponse = {
 };
 
 export type RecommendedCooldown = {
-  cooldownId: string;
+  /** `null` when `isMandatory` is false: advice, not a lock. */
+  cooldownId: string | null;
   strategyType: StrategyType;
   durationSeconds: number;
   isMandatory: boolean;
 };
 
 /**
- * §3.6 embeds the tilt evaluation in the 201 so the UI can render the lock
- * even if the parallel SignalR push races it — or, as with the current
- * backend, has not been wired yet.
+ * §3.6 embeds the tilt evaluation in the 201 so the UI can react even if the
+ * parallel SignalR push is late or lost.
  */
 export type TiltEvaluation = {
   tiltCoefficient: number;
   riskFlag: RiskFlag;
   windowSize: number;
   consecutiveLosses: number;
+  /** avg(post - pre) over the window; same value as the push carries. */
+  tiltTrajectory: number;
   recommendedCooldown: RecommendedCooldown | null;
 };
 
@@ -98,8 +102,37 @@ export type MatchLogResponse = {
   tiltEvaluation: TiltEvaluation;
 };
 
+/**
+ * A standing lock and its deadlines: `activeCooldown` on `GET /sessions/active`
+ * and the `CooldownLockEngaged` push, which carry the same fields.
+ */
+export type ActiveCooldown = {
+  cooldownId: string;
+  strategyType: StrategyType;
+  durationSeconds: number;
+  startedAtUtc: string;
+  /** 80% elapsed: the server accepts a confirmation from here on. */
+  unlockAtUtc: string;
+  /** 100% elapsed. Still locked: only a confirmation or the auto-release ends it. */
+  lockExpiresAtUtc: string;
+  /** The server gives up waiting and releases it, not counted as completed. */
+  autoReleaseAtUtc: string;
+  coachMessage: string;
+};
+
+/** `GET /sessions/active`. */
+export type ActiveSession = {
+  sessionId: string;
+  gameType: GameType;
+  startTime: string;
+  matchesCount: number;
+  activeCooldown: ActiveCooldown | null;
+};
+
 export type LogMatchRequest = {
   sessionId: string;
+  /** Made once per match and repeated on a retry, so a retry never logs twice. */
+  clientMatchId: string;
   matchOutcome: MatchOutcome;
   /** 0.00-100.00 */
   performanceScore: number;
@@ -127,5 +160,59 @@ export async function logMatch(request: LogMatchRequest): Promise<MatchLogRespon
   return data;
 }
 
-/** Cooldown durations are fixed at 15 minutes server-side for this phase. */
-export const DEFAULT_COOLDOWN_SECONDS = 900;
+const STRATEGY_TYPES: readonly string[] = ['breathing', 'stretching', 'hydration'];
+
+/** An unknown strategy still has to render something: breathing needs no props. */
+export function toStrategyType(value: unknown): StrategyType {
+  return typeof value === 'string' && STRATEGY_TYPES.includes(value)
+    ? (value as StrategyType)
+    : 'breathing';
+}
+
+/** Checks a lock off the wire. `null` if anything the lock screen needs is missing. */
+export function parseActiveCooldown(source: unknown): ActiveCooldown | null {
+  const raw = (source ?? {}) as Partial<Record<keyof ActiveCooldown, unknown>>;
+  const { cooldownId, durationSeconds, startedAtUtc, unlockAtUtc, lockExpiresAtUtc } = raw;
+  const { autoReleaseAtUtc, coachMessage } = raw;
+  const isTimestamp = (value: unknown): value is string =>
+    typeof value === 'string' && Number.isFinite(parseUtc(value));
+
+  if (
+    typeof cooldownId !== 'string' ||
+    typeof durationSeconds !== 'number' ||
+    !isTimestamp(startedAtUtc) ||
+    !isTimestamp(unlockAtUtc) ||
+    !isTimestamp(lockExpiresAtUtc) ||
+    !isTimestamp(autoReleaseAtUtc)
+  ) {
+    return null;
+  }
+
+  return {
+    cooldownId,
+    strategyType: toStrategyType(raw.strategyType),
+    durationSeconds,
+    startedAtUtc,
+    unlockAtUtc,
+    lockExpiresAtUtc,
+    autoReleaseAtUtc,
+    coachMessage: typeof coachMessage === 'string' ? coachMessage : 'Step away from the queue.',
+  };
+}
+
+/**
+ * GET /api/v1/sessions/active. `null` only when the server says so (204);
+ * an answer that does not make sense throws instead of ending the session.
+ */
+export async function getActiveSession(): Promise<ActiveSession | null> {
+  const { status, data } = await apiGet<ActiveSession | null>('/sessions/active');
+  if (status === 204) {
+    return null;
+  }
+
+  const activeCooldown = parseActiveCooldown(data?.activeCooldown);
+  if (typeof data?.sessionId !== 'string' || (data.activeCooldown && !activeCooldown)) {
+    throw networkError();
+  }
+  return { ...data, activeCooldown };
+}

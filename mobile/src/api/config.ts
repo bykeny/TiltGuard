@@ -47,8 +47,12 @@ export const TILT_HUB_URL = `${API_BASE_URL}/hubs/tilt`;
 /** Request timeout for REST calls, in milliseconds. */
 export const API_TIMEOUT_MS = 15_000;
 
+/** Shorter for logout: the next sign-in waits for it (see `auth.ts`). */
+export const LOGOUT_TIMEOUT_MS = 8_000;
+
 export const AUTH_ENDPOINTS = {
   register: `${API_V1_URL}/auth/register`,
   login: `${API_V1_URL}/auth/login`,
   refresh: `${API_V1_URL}/auth/refresh`,
+  logout: `${API_V1_URL}/auth/logout`,
 } as const;

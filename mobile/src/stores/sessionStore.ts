@@ -1,41 +1,61 @@
 /**
  * Session store (§7): mirrors the server's session state machine.
  *
- * Two independent inputs drive this store and they can race:
- *   - REST responses (§3.4-3.6), which embed the tilt evaluation, and
+ * Three inputs drive it, and they race:
+ *   - `syncActiveSession`, which reads the server's whole answer and is
+ *     authoritative,
+ *   - REST responses (§3.4-3.6), and
  *   - SignalR pushes (§4.4).
- * Whichever arrives first engages the lock; the other is idempotent.
+ * Responses and pushes make the UI react at once; anything they leave uncertain
+ * is settled by a sync.
  */
 import { create } from 'zustand';
 
-import { ApiError, readActiveSessionId, readCooldownLock } from '@/src/api/errors';
+import { parseUtc, serverNow } from '@/src/api/clock';
+import { ApiError, readCooldownLock } from '@/src/api/errors';
+import { createRetryLoop } from '@/src/api/retry';
 import {
-  DEFAULT_COOLDOWN_SECONDS,
   endSession as endSessionRequest,
+  getActiveSession,
   logMatch as logMatchRequest,
   startSession as startSessionRequest,
+  type ActiveCooldown,
+  type ActiveSession,
   type GameType,
   type LogMatchRequest,
   type MatchLogResponse,
+  type RecommendedCooldown,
   type SessionEndResponse,
   type SessionStartResponse,
-  type TiltEvaluation,
 } from '@/src/api/sessions';
+import { randomUuid } from '@/src/api/uuid';
 import type {
   CooldownLockPayload,
   CooldownReleasePayload,
+  SessionStatePayload,
   TiltAlertPayload,
 } from '@/src/realtime/payloads';
+import { useAuthStore } from '@/src/stores/authStore';
 
 export type SessionState = 'Idle' | 'InMatch' | 'Evaluating' | 'CooldownLocked';
 
-/** What the cooldown screen needs to render and count down. */
-export type CooldownLock = {
-  cooldownId: string | null;
-  coachMessage: string;
-  /** ISO-8601. The countdown is derived from this, never from a local tick. */
-  expiresAtUtc: string;
-  strategyType: string;
+export type CooldownLock = ActiveCooldown & {
+  /** Pieced together locally; the next sync replaces it with the server's version. */
+  isProvisional: boolean;
+};
+
+/** What the user entered for one match. */
+export type MatchDraft = Omit<LogMatchRequest, 'sessionId' | 'clientMatchId'>;
+
+/**
+ * A match whose outcome on the server is not known. Retrying sends exactly this
+ * again: with the same id the server returns the original result if it already
+ * has the match, so changed values must not travel under it.
+ */
+export type PendingMatch = {
+  sessionId: string;
+  clientMatchId: string;
+  draft: MatchDraft;
 };
 
 type SessionStoreState = {
@@ -47,17 +67,30 @@ type SessionStoreState = {
   /** ISO-8601 session start, for the duration ticker. */
   startedAt: string | null;
   matchesLogged: number;
+  pendingMatch: PendingMatch | null;
   isBusy: boolean;
 
+  /** Resolves `null` when a session was already open and has been resumed. */
   startSession: (gameType: GameType) => Promise<SessionStartResponse | null>;
   endSession: () => Promise<SessionEndResponse>;
-  logMatch: (payload: Omit<LogMatchRequest, 'sessionId'>) => Promise<MatchLogResponse>;
-  setTiltAlert: (payload: TiltAlertPayload) => void;
+  /** Retries `pendingMatch` if there is one; otherwise logs `draft` as a new match. */
+  logMatch: (draft: MatchDraft) => Promise<MatchLogResponse>;
+  discardPendingMatch: () => void;
 
+  /**
+   * Replaces local session and lock state with the server's. Concurrent calls
+   * share one request. Resolves `false` if the server could not be read, in
+   * which case a retry is already scheduled.
+   *
+   * `poll` marks a routine check: it may reuse an answer already on its way,
+   * where every other caller needs one at least as new as its own call.
+   */
+  syncActiveSession: (options?: { poll?: boolean }) => Promise<boolean>;
+
+  setTiltAlert: (payload: TiltAlertPayload) => void;
   engageCooldown: (payload: CooldownLockPayload) => void;
   releaseCooldown: (payload: CooldownReleasePayload) => void;
-  /** Adopts a session the server says is already open (§3.4 409 details). */
-  adoptSession: (sessionId: string, gameType: GameType | null) => void;
+  applySessionState: (payload: SessionStatePayload) => void;
   reset: () => void;
 };
 
@@ -69,219 +102,417 @@ const IDLE_STATE = {
   cooldownLock: null,
   startedAt: null,
   matchesLogged: 0,
-  isBusy: false,
+  pendingMatch: null,
 };
 
-function expiryFromSeconds(durationSeconds: number): string {
-  const seconds = durationSeconds > 0 ? durationSeconds : DEFAULT_COOLDOWN_SECONDS;
-  return new Date(Date.now() + seconds * 1000).toISOString();
+/** `TiltEngine:ReleaseGraceSeconds`. Only for a provisional lock, until the sync. */
+const DEFAULT_RELEASE_GRACE_MS = 120_000;
+const MAX_SYNC_READS = 3;
+
+/** Bumped by `reset`, so work begun for one user cannot land in the next one's state. */
+let generation = 0;
+/** Bumped by every change, so a snapshot read before one is not applied after it. */
+let revision = 0;
+let inFlightSync: Promise<boolean> | null = null;
+/** A release is final, so anything still describing this lock is out of date. */
+let lastReleasedId: string | null = null;
+
+const toIso = (epochMs: number): string => new Date(epochMs).toISOString();
+
+/** The state a session rests in: a standing lock always wins. */
+function restingState(state: {
+  cooldownLock: CooldownLock | null;
+  activeSessionId: string | null;
+}): SessionState {
+  if (state.cooldownLock) {
+    return 'CooldownLocked';
+  }
+  return state.activeSessionId ? 'InMatch' : 'Idle';
 }
 
 /**
- * Builds a lock from the REST evaluation. §3.6 gives a duration but no expiry
- * timestamp, so it is anchored to the moment of receipt.
+ * Builds a lock from an evaluation, which names the cooldown but not its
+ * deadlines. The unlock time is set to 100%, late but never early, for the
+ * moment until the push or the sync brings the real one. Returns `null` for
+ * advice and for a cooldown that is already over.
  */
-function lockFromEvaluation(evaluation: TiltEvaluation): CooldownLock {
-  const recommendation = evaluation.recommendedCooldown;
+function lockFromEvaluation(
+  action: RecommendedCooldown | null,
+  evaluatedAtUtc: string
+): CooldownLock | null {
+  if (!action?.isMandatory || !action.cooldownId || action.cooldownId === lastReleasedId) {
+    return null;
+  }
+
+  const expiresAt = parseUtc(evaluatedAtUtc) + action.durationSeconds * 1000;
+  if (!(serverNow() < expiresAt + DEFAULT_RELEASE_GRACE_MS)) {
+    return null;
+  }
+
   return {
-    cooldownId: recommendation?.cooldownId ?? null,
-    coachMessage:
-      evaluation.consecutiveLosses > 1
-        ? `${evaluation.consecutiveLosses} losses in a row. Reset before you queue again.`
-        : 'Tilt is critical. Reset before you queue again.',
-    expiresAtUtc: expiryFromSeconds(recommendation?.durationSeconds ?? 0),
-    strategyType: recommendation?.strategyType ?? 'breathing',
+    cooldownId: action.cooldownId,
+    strategyType: action.strategyType,
+    durationSeconds: action.durationSeconds,
+    startedAtUtc: evaluatedAtUtc,
+    unlockAtUtc: toIso(expiresAt),
+    lockExpiresAtUtc: toIso(expiresAt),
+    autoReleaseAtUtc: toIso(expiresAt + DEFAULT_RELEASE_GRACE_MS),
+    coachMessage: 'Tilt is critical. Reset before you queue again.',
+    isProvisional: true,
   };
 }
 
-export const useSessionStore = create<SessionStoreState>((set, get) => ({
-  ...IDLE_STATE,
+/** Fallback for a 423 whose follow-up sync failed. The real deadlines are in the error. */
+function lockFromRefusal(error: ApiError): CooldownLock | null {
+  const refused = readCooldownLock(error);
+  if (!refused) {
+    return null;
+  }
+  const now = serverNow();
+  return {
+    ...refused,
+    strategyType: 'breathing',
+    startedAtUtc: toIso(now),
+    durationSeconds: Math.max(1, Math.round((parseUtc(refused.lockExpiresAtUtc) - now) / 1000)),
+    coachMessage: 'Step away from the queue.',
+    isProvisional: true,
+  };
+}
 
-  startSession: async (gameType) => {
-    set({ isBusy: true });
+/** A repeated or late evaluation must not replace a newer one. */
+function newerAlert(
+  current: TiltAlertPayload | null,
+  next: TiltAlertPayload
+): TiltAlertPayload | null {
+  // The evaluation behind a lock that is already over: the engine has started
+  // afresh since, so showing it would report a tilt level that no longer holds.
+  const cooldownId = next.recommendedCooldownAction?.cooldownId ?? null;
+  if (cooldownId !== null && cooldownId === lastReleasedId) {
+    return current;
+  }
+  return current && parseUtc(current.evaluatedAtUtc) > parseUtc(next.evaluatedAtUtc)
+    ? current
+    : next;
+}
+
+export const useSessionStore = create<SessionStoreState>((set, get) => {
+  const syncRetry = createRetryLoop(() => void get().syncActiveSession());
+
+  const settle = () => set((state) => ({ sessionState: restingState(state) }));
+
+  /** Drops the current lock. The engine starts afresh after one, so the read goes too. */
+  const clearLock = (cooldownId: string) => {
+    lastReleasedId = cooldownId;
+    set((state) => ({
+      cooldownLock: null,
+      latestAlert: null,
+      sessionState: restingState({ ...state, cooldownLock: null }),
+    }));
+  };
+
+  const applySnapshot = (snapshot: ActiveSession | null) => {
+    if (!snapshot) {
+      set({ ...IDLE_STATE });
+      return;
+    }
+
+    const held = get().cooldownLock;
+    const active =
+      snapshot.activeCooldown?.cooldownId === lastReleasedId ? null : snapshot.activeCooldown;
+    if (held && !active) {
+      clearLock(held.cooldownId);
+    }
+
+    set((state) => {
+      const isSameSession = state.activeSessionId === snapshot.sessionId;
+      // A lock never changes once the server has described it; keeping the
+      // object spares the lock screen a re-render on every poll.
+      const isKnownLock =
+        held !== null && !held.isProvisional && held.cooldownId === active?.cooldownId;
+      const cooldownLock = isKnownLock ? held : active && { ...active, isProvisional: false };
+
+      const next = {
+        activeSessionId: snapshot.sessionId,
+        gameType: snapshot.gameType,
+        startedAt: snapshot.startTime,
+        matchesLogged: snapshot.matchesCount,
+        latestAlert: isSameSession ? state.latestAlert : null,
+        pendingMatch: isSameSession ? state.pendingMatch : null,
+        cooldownLock,
+      };
+      const isEvaluating = state.sessionState === 'Evaluating' && !cooldownLock;
+      return { ...next, sessionState: isEvaluating ? 'Evaluating' : restingState(next) };
+    });
+  };
+
+  const runSync = async (startedIn: number): Promise<boolean> => {
+    let isApplied = false;
     try {
-      const session = await startSessionRequest(gameType);
-      set({
-        activeSessionId: session.sessionId,
-        gameType: session.gameType,
-        startedAt: session.startTime,
-        sessionState: 'InMatch',
-        latestAlert: null,
-        cooldownLock: null,
-        matchesLogged: 0,
-      });
-      return session;
-    } catch (error) {
-      // §3.4: a 409 hands back the live session id so the client resumes
-      // rather than stranding the user with an error they cannot clear.
-      if (error instanceof ApiError && error.code === 'SESSION_ALREADY_ACTIVE') {
-        const existingId = readActiveSessionId(error);
-        if (existingId) {
-          get().adoptSession(existingId, gameType);
-          return null;
+      for (let read = 0; read < MAX_SYNC_READS && !isApplied; read += 1) {
+        const readFrom = revision;
+        const snapshot = await getActiveSession();
+        if (startedIn !== generation) {
+          return false;
+        }
+        // Something changed while this was on its way, so it may describe the
+        // moment before. Read again rather than undo the change.
+        if (readFrom === revision) {
+          applySnapshot(snapshot);
+          isApplied = true;
         }
       }
-      throw error;
-    } finally {
-      set({ isBusy: false });
-    }
-  },
-
-  endSession: async () => {
-    const { activeSessionId } = get();
-    if (!activeSessionId) {
-      throw new ApiError('NOT_FOUND', 'No active session to end.', 404);
-    }
-
-    set({ isBusy: true });
-    try {
-      const summary = await endSessionRequest(activeSessionId);
-      set({ ...IDLE_STATE });
-      return summary;
     } catch (error) {
-      // §3.5: ending is not an escape hatch from a mandatory cooldown. Adopt
-      // the lock the server reports so the UI shows the wall the user hit.
-      if (error instanceof ApiError && error.isCooldownLock) {
-        const { cooldownId, lockExpiresAtUtc } = readCooldownLock(error);
-        set({
-          sessionState: 'CooldownLocked',
-          cooldownLock: {
-            cooldownId,
-            coachMessage: error.message,
-            expiresAtUtc: lockExpiresAtUtc ?? expiryFromSeconds(0),
-            strategyType: 'breathing',
-          },
-        });
+      console.warn('[session] sync failed:', error);
+    }
+
+    if (startedIn !== generation) {
+      return false;
+    }
+    inFlightSync = null;
+    if (isApplied) {
+      syncRetry.reset();
+    } else if (useAuthStore.getState().connectionIssue === null) {
+      // Otherwise the pending token refresh is already retrying, and its
+      // success triggers a sync.
+      syncRetry.schedule();
+    }
+    return isApplied;
+  };
+
+  /** A 423: show the server's lock, or what the error says of it if we cannot read it. */
+  const adoptRefusedLock = async (error: ApiError, startedIn: number) => {
+    const isSynced = await get().syncActiveSession();
+    if (!isSynced && startedIn === generation && !get().cooldownLock) {
+      set({ cooldownLock: lockFromRefusal(error) });
+    }
+  };
+
+  return {
+    ...IDLE_STATE,
+    isBusy: false,
+
+    startSession: async (gameType) => {
+      const startedIn = generation;
+      set({ isBusy: true });
+      try {
+        const session = await startSessionRequest(gameType);
+        if (startedIn === generation) {
+          revision += 1;
+          set({
+            ...IDLE_STATE,
+            activeSessionId: session.sessionId,
+            gameType: session.gameType,
+            startedAt: session.startTime,
+            sessionState: 'InMatch',
+          });
+        }
+        return session;
+      } catch (error) {
+        // §3.4: a session is already open, here or on another device. Load the
+        // real one, with its own game and start time, instead of dead-ending.
+        if (error instanceof ApiError && error.status === 409) {
+          await get().syncActiveSession();
+          if (get().activeSessionId) {
+            return null;
+          }
+        } else if (startedIn === generation) {
+          // The session may have been opened and only the answer lost.
+          void get().syncActiveSession();
+        }
+        throw error;
+      } finally {
+        if (startedIn === generation) {
+          set({ isBusy: false });
+        }
       }
-      throw error;
-    } finally {
-      set({ isBusy: false });
-    }
-  },
+    },
 
-  logMatch: async (payload) => {
-    const { activeSessionId } = get();
-    if (!activeSessionId) {
-      throw new ApiError('NOT_FOUND', 'No active session.', 404);
-    }
+    endSession: async () => {
+      const { activeSessionId } = get();
+      if (!activeSessionId) {
+        throw new ApiError('NOT_FOUND', 'No active session to end.', 404);
+      }
 
-    set({ isBusy: true, sessionState: 'Evaluating' });
-    try {
-      const result = await logMatchRequest({ ...payload, sessionId: activeSessionId });
-      const evaluation = result.tiltEvaluation;
+      const startedIn = generation;
+      set({ isBusy: true });
+      try {
+        const summary = await endSessionRequest(activeSessionId);
+        if (startedIn === generation) {
+          revision += 1;
+          set({ ...IDLE_STATE });
+        }
+        return summary;
+      } catch (error) {
+        if (startedIn === generation) {
+          if (error instanceof ApiError && error.isCooldownLock) {
+            // §3.5: ending is not an escape hatch from a mandatory cooldown.
+            await adoptRefusedLock(error, startedIn);
+            settle();
+          } else {
+            // A 404 means it is already over; a lost answer may mean the same.
+            await get().syncActiveSession();
+          }
+        }
+        throw error;
+      } finally {
+        if (startedIn === generation) {
+          set({ isBusy: false });
+        }
+      }
+    },
 
+    logMatch: async (draft) => {
+      const { activeSessionId, pendingMatch } = get();
+      if (!activeSessionId) {
+        throw new ApiError('NOT_FOUND', 'No active session.', 404);
+      }
+
+      const isRetry = pendingMatch?.sessionId === activeSessionId;
+      const match: PendingMatch = isRetry
+        ? pendingMatch
+        : { sessionId: activeSessionId, clientMatchId: randomUuid(), draft };
+
+      const startedIn = generation;
       set((state) => ({
-        matchesLogged: state.matchesLogged + 1,
-        latestAlert: {
-          tiltCoefficient: evaluation.tiltCoefficient,
-          riskFlag: evaluation.riskFlag,
-          consecutiveLosses: evaluation.consecutiveLosses,
-          tiltTrajectory: payload.postMatchTiltLevel - payload.preMatchTiltLevel,
-          recommendedCooldownAction: evaluation.recommendedCooldown
-            ? {
-                cooldownId: evaluation.recommendedCooldown.cooldownId,
-                strategyType: evaluation.recommendedCooldown.strategyType,
-                durationSeconds: evaluation.recommendedCooldown.durationSeconds,
-                isMandatory: evaluation.recommendedCooldown.isMandatory,
-              }
-            : null,
-          evaluatedAtUtc: result.loggedAt,
-        },
+        isBusy: true,
+        pendingMatch: match,
+        sessionState: state.cooldownLock ? 'CooldownLocked' : 'Evaluating',
       }));
 
-      // The synchronous path into the lock — it does not wait for §4.4's push.
-      if (evaluation.riskFlag === 'lockRequired') {
-        set({
-          sessionState: 'CooldownLocked',
-          cooldownLock: get().cooldownLock ?? lockFromEvaluation(evaluation),
+      try {
+        const result = await logMatchRequest({
+          ...match.draft,
+          sessionId: match.sessionId,
+          clientMatchId: match.clientMatchId,
         });
-      } else {
-        set({ sessionState: 'InMatch' });
-      }
+        if (startedIn !== generation || get().activeSessionId !== match.sessionId) {
+          return result;
+        }
 
-      return result;
-    } catch (error) {
-      // 423 here is the enforcement mechanism: a lock is already standing.
-      if (error instanceof ApiError && error.isCooldownLock) {
-        const { cooldownId, lockExpiresAtUtc } = readCooldownLock(error);
-        set({
-          sessionState: 'CooldownLocked',
-          cooldownLock: get().cooldownLock ?? {
-            cooldownId,
-            coachMessage: error.message,
-            expiresAtUtc: lockExpiresAtUtc ?? expiryFromSeconds(0),
-            strategyType: 'breathing',
-          },
+        const { recommendedCooldown, ...evaluation } = result.tiltEvaluation;
+        revision += 1;
+        set((state) => {
+          const cooldownLock =
+            state.cooldownLock ?? lockFromEvaluation(recommendedCooldown, result.loggedAt);
+          return {
+            cooldownLock,
+            sessionState: restingState({ ...state, cooldownLock }),
+            pendingMatch: null,
+            // A retry may be answered with a match that is already counted.
+            matchesLogged: isRetry ? state.matchesLogged : state.matchesLogged + 1,
+            latestAlert: newerAlert(state.latestAlert, {
+              tiltCoefficient: evaluation.tiltCoefficient,
+              riskFlag: evaluation.riskFlag,
+              consecutiveLosses: evaluation.consecutiveLosses,
+              tiltTrajectory: evaluation.tiltTrajectory,
+              recommendedCooldownAction: recommendedCooldown,
+              evaluatedAtUtc: result.loggedAt,
+            }),
+          };
         });
-      } else {
-        set({ sessionState: 'InMatch' });
+
+        // The server's match count and, if this locked, the lock's deadlines.
+        void get().syncActiveSession();
+        return result;
+      } catch (error) {
+        if (startedIn !== generation) {
+          throw error;
+        }
+
+        // Undecided: keep the match so a retry repeats the same id. Anything
+        // else is the server's final answer about it.
+        const isUndecided = !(error instanceof ApiError) || error.isTransient;
+        if (!isUndecided) {
+          set({ pendingMatch: null });
+        }
+
+        if (error instanceof ApiError && error.isCooldownLock) {
+          await adoptRefusedLock(error, startedIn);
+        } else {
+          // The match may have been saved, and may even have locked the session.
+          void get().syncActiveSession();
+        }
+        settle();
+        throw error;
+      } finally {
+        if (startedIn === generation) {
+          set({ isBusy: false });
+        }
       }
-      throw error;
-    } finally {
-      set({ isBusy: false });
-    }
-  },
+    },
 
-  setTiltAlert: (payload) => {
-    set({ latestAlert: payload });
+    discardPendingMatch: () => {
+      if (!get().isBusy) {
+        set({ pendingMatch: null });
+      }
+    },
 
-    // A pushed alert can itself be the lock signal (§4.4 sends both).
-    const action = payload.recommendedCooldownAction;
-    if (payload.riskFlag === 'lockRequired' && action?.isMandatory) {
-      set((state) => ({
-        sessionState: 'CooldownLocked',
-        cooldownLock: state.cooldownLock ?? {
-          cooldownId: action.cooldownId,
-          coachMessage: 'Tilt is critical. Reset before you queue again.',
-          expiresAtUtc: expiryFromSeconds(action.durationSeconds),
-          strategyType: action.strategyType,
-        },
-      }));
-    } else if (get().sessionState === 'Evaluating') {
-      set({ sessionState: 'InMatch' });
-    }
-  },
+    syncActiveSession: ({ poll = false } = {}) => {
+      if (!useAuthStore.getState().isAuthenticated) {
+        return Promise.resolve(false);
+      }
+      if (!poll) {
+        revision += 1;
+      }
+      if (!inFlightSync) {
+        syncRetry.cancel();
+        inFlightSync = runSync(generation);
+      }
+      return inFlightSync;
+    },
 
-  engageCooldown: (payload) => {
-    set({
-      sessionState: 'CooldownLocked',
-      cooldownLock: {
-        cooldownId: payload.cooldownId,
-        coachMessage: payload.coachMessage,
-        expiresAtUtc: payload.lockExpiresAtUtc ?? expiryFromSeconds(payload.durationSeconds),
-        strategyType: payload.strategyType,
-      },
-    });
-  },
+    setTiltAlert: (payload) => {
+      revision += 1;
+      set((state) => {
+        const cooldownLock =
+          state.cooldownLock ??
+          lockFromEvaluation(payload.recommendedCooldownAction, payload.evaluatedAtUtc);
+        return {
+          latestAlert: newerAlert(state.latestAlert, payload),
+          cooldownLock,
+          sessionState: cooldownLock ? 'CooldownLocked' : state.sessionState,
+        };
+      });
+    },
 
-  releaseCooldown: (payload) => {
-    const { cooldownLock, activeSessionId } = get();
-
-    // A release for a lock we are not holding is stale — ignore it rather than
-    // clearing a newer lock that engaged in between.
-    if (cooldownLock && payload.cooldownId && cooldownLock.cooldownId) {
-      if (cooldownLock.cooldownId !== payload.cooldownId) {
+    engageCooldown: (payload) => {
+      if (payload.cooldownId === lastReleasedId) {
         return;
       }
-    }
+      revision += 1;
+      set({
+        sessionState: 'CooldownLocked',
+        cooldownLock: { ...payload, isProvisional: false },
+      });
+    },
 
-    set({
-      cooldownLock: null,
-      sessionState: activeSessionId ? 'InMatch' : 'Idle',
-    });
-  },
+    releaseCooldown: ({ cooldownId }) => {
+      const held = get().cooldownLock;
+      if (held && held.cooldownId !== cooldownId) {
+        return; // about another lock; this one stands
+      }
+      revision += 1;
+      if (held) {
+        clearLock(cooldownId);
+      } else {
+        lastReleasedId = cooldownId;
+      }
+    },
 
-  adoptSession: (sessionId, gameType) => {
-    set({
-      activeSessionId: sessionId,
-      gameType,
-      sessionState: 'InMatch',
-      // The server did not tell us when it started; the ticker shows elapsed
-      // time from adoption rather than inventing a start instant.
-      startedAt: null,
-      cooldownLock: null,
-    });
-  },
+    applySessionState: ({ sessionId, matchesLogged }) => {
+      // The lock itself comes from the sync that follows every join; this
+      // payload says that there is one but not which.
+      if (sessionId === get().activeSessionId) {
+        set({ matchesLogged });
+      }
+    },
 
-  reset: () => set({ ...IDLE_STATE }),
-}));
+    reset: () => {
+      generation += 1;
+      inFlightSync = null;
+      lastReleasedId = null;
+      syncRetry.reset();
+      set({ ...IDLE_STATE, isBusy: false });
+    },
+  };
+});

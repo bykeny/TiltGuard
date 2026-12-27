@@ -3,9 +3,9 @@ import { Stack } from 'expo-router';
 /**
  * Session stack (§7).
  *
- * `cooldown` is deliberately non-dismissable: no header, no swipe-back gesture,
- * and the screen itself swallows the Android hardware back press. The only way
- * out is `CooldownLockReleased` from the hub or the watchdog's expiry.
+ * `cooldown` is deliberately non-dismissable: no header and no swipe-back here,
+ * while the parent layout blocks the Android back button and its own swipe. The
+ * only way out is the server releasing the lock.
  */
 export default function SessionLayout() {
   return (

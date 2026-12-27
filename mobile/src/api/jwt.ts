@@ -2,8 +2,9 @@
  * Minimal JWT inspection — claims only, never verification.
  *
  * The signature is authoritative on the server; the client reads `exp` purely
- * to avoid booting into a UI that every request would 401 against.
+ * to know when a token needs refreshing before it is used.
  */
+import { serverNow } from './clock';
 
 type JwtClaims = {
   exp?: number;
@@ -62,7 +63,7 @@ export function isAccessTokenUsable(token: string | null): token is string {
     return false;
   }
 
-  const nowSeconds = Math.floor(Date.now() / 1000);
+  const nowSeconds = Math.floor(serverNow() / 1000);
   return claims.exp > nowSeconds + EXPIRY_SKEW_SECONDS;
 }
 
