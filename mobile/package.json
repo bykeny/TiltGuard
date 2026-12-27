@@ -7,6 +7,7 @@
     "@react-native-vector-icons/ionicons": "^14.0.2",
     "expo": "~57.0.34",
     "expo-constants": "~57.0.12",
+    "expo-dev-client": "~57.0.22",
     "expo-font": "~57.0.0",
     "expo-linking": "~57.0.14",
     "expo-router": "~57.0.32",

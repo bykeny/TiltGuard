@@ -1,0 +1,26 @@
+# HTTPS in front of the API, used by docker-compose.prod.yml.
+#
+# Caddy obtains and renews the certificate for API_DOMAIN by itself (from a public CA; from its own
+# local CA for "localhost"), redirects HTTP to HTTPS, and passes the SignalR WebSocket through.
+#
+# It discards any X-Forwarded-For a client sends and writes the real address, which is what the
+# API's per-IP rate limit reads.
+
+{
+	# SignalR sends the access token in the query string, and Caddy's error log records the request
+	# URI (when the API is down, for one). Mask the token there.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace access_token REDACTED
+				}
+			}
+		}
+	}
+}
+
+{$API_DOMAIN} {
+	reverse_proxy api:8080
+}

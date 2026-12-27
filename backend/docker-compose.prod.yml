@@ -1,31 +1,36 @@
-# Production stack.
+# Production stack: Caddy (HTTPS) -> API -> Postgres, plus a one-shot migration step.
 #
-#   cp .env.prod.example    .env.prod      # then fill in every CHANGE_ME
-#   cp .env.prod.db.example .env.prod.db
+#   cp .env.prod.example       .env.prod         # then fill in every CHANGE_ME
+#   cp .env.prod.db.example    .env.prod.db
+#   cp .env.prod.caddy.example .env.prod.caddy
 #   docker compose -f docker-compose.prod.yml up -d --build
 #
-# Configuration reaches both services through `env_file`, not through ${...}
+# Configuration reaches the services through `env_file`, not through ${...}
 # interpolation. That distinction matters: compose interpolates ${VAR} from the
 # shell or from `.env`, never from an `env_file:` entry, so a stack written the
 # other way silently comes up with empty settings unless every command carries
 # `--env-file .env.prod`. Passing the variables straight into the containers
 # keeps the plain `up` command above correct.
 #
-# SCHEMA: this stack does not run migrations. A brand-new volume starts empty and
-# every query will fail until the schema exists. Apply it once, from a machine
-# with the .NET SDK, before or immediately after the first `up`:
+# SCHEMA: `migrate` applies pending EF Core migrations and exits, and `api` starts
+# only after it has succeeded. With nothing pending it changes nothing.
 #
-#   dotnet ef database update --project TiltGuard.API
-#
-# (Point ConnectionStrings__TiltGuard at the published port, or run it from a
-# one-shot SDK container attached to this network.)
+# Never run `down -v` here: the volumes hold the database and the TLS certificates.
 
 name: tiltguard-prod
+
+# Container logs are rotated, so they cannot fill the server's disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
 
 services:
   db:
     image: postgres:16
     restart: unless-stopped
+    logging: *logging
     # Postgres credentials only. An env_file applies to the whole service, so
     # sharing one file with `api` would put Jwt__Secret and the RevenueCat
     # webhook secret inside the database container — giving anyone who can exec
@@ -35,26 +40,48 @@ services:
     volumes:
       - tiltguard_prod_pgdata:/var/lib/postgresql/data
     # Reachable only from the compose network — never published to the host.
-    # The API is the sole client, and it resolves this service by name.
     expose:
       - "5432"
     healthcheck:
       # $$ escapes compose's own interpolation so the shell *inside* the
-      # container expands these from the env_file values.
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 10s
+      # container expands these from the env_file values. -h 127.0.0.1 matters:
+      # during first-boot initdb a temporary server answers on the unix socket
+      # only, and `migrate` must not be started against that.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
       # Generous: the very first boot has to initdb before it can answer.
       start_period: 30s
 
-  api:
+  # Runs the API image with --migrate. It is the only service that builds the
+  # image, and `api` reuses it, so what serves is exactly what migrated.
+  migrate:
+    image: tiltguard-prod-api
     build:
       # Context is this directory, so the Dockerfile can reach the whole
       # solution rather than just the one project.
       context: .
       dockerfile: TiltGuard.API/Dockerfile
+    command: ["--migrate"]
+    restart: "no"
+    logging: *logging
+    env_file:
+      - .env.prod
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+    depends_on:
+      db:
+        condition: service_healthy
+    # The image's HEALTHCHECK probes a web server, which this never starts.
+    healthcheck:
+      disable: true
+
+  api:
+    image: tiltguard-prod-api
+    pull_policy: never        # built by `migrate`; there is no registry to pull from
     restart: unless-stopped
+    logging: *logging
     env_file:
       - .env.prod
     environment:
@@ -62,21 +89,59 @@ services:
       # deployment topology, not operator-tunable secrets.
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
+      # Believe X-Forwarded-For / X-Forwarded-Proto from Caddy's fixed address and
+      # from nowhere else, so per-IP rate limits see the real client.
+      ForwardedHeaders__KnownProxies__0: "172.30.250.2"
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      # Host-side 8080 is expected to sit behind a TLS-terminating reverse
-      # proxy; bind it to the loopback interface instead if the proxy runs on
-      # this same host: "127.0.0.1:8080:8080".
-      - "8080:8080"
+      migrate:
+        condition: service_completed_successfully
+    # Not published to the host: the only way in from outside is through Caddy.
+    expose:
+      - "8080"
+    networks:
+      - default               # to reach db
+      - edge                  # to be reached by caddy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
       interval: 30s
-      timeout: 3s
+      timeout: 6s
       retries: 3
       start_period: 20s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    env_file:
+      - .env.prod.caddy
+    ports:
+      - "80:80"               # certificate challenges and the redirect to HTTPS
+      - "443:443"
+      - "443:443/udp"         # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data      # certificates and keys
+      - caddy_config:/config
+    depends_on:
+      - api
+    networks:
+      edge:
+        ipv4_address: 172.30.250.2
+
+networks:
+  # Only Caddy and the API. If this subnet collides with one on your server,
+  # change it here together with the two 172.30.250.x addresses above.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+          # Automatic addresses come from the upper half, so none can take Caddy's.
+          ip_range: 172.30.250.128/25
 
 volumes:
   tiltguard_prod_pgdata:
     name: tiltguard_prod_pgdata
+  caddy_data:
+  caddy_config:

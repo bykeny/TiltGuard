@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.SignalR;
@@ -89,12 +90,9 @@ builder.Services.AddHostedService<CooldownWatchdog>();
 
 builder.Services.AddSignalR();
 
-// Liveness only, by design: an empty check set reports Healthy whenever the
-// process can serve a request. Deliberately *not* wired to the database - the
-// container's HEALTHCHECK restarts on failure, so folding a transient Postgres
-// blip into this signal would take down a healthy API. Database readiness is
-// gated by compose's `depends_on: service_healthy` instead.
-builder.Services.AddHealthChecks();
+// Only /health/ready runs this; /health runs no checks at all (see the mappings below).
+builder.Services.AddHealthChecks()
+    .AddCheck<DatabaseReadinessCheck>("database", failureStatus: null, tags: ["ready"], timeout: TimeSpan.FromSeconds(5));
 
 // Must be registered for Context.UserIdentifier to resolve at all - see SubClaimUserIdProvider
 // for why the default NameIdentifier-based provider comes back null in this app (§4.4).
@@ -184,6 +182,26 @@ builder.Services.AddRateLimiter(options =>
 
 var app = builder.Build();
 
+// `dotnet TiltGuard.API.dll --migrate` brings the schema up to date and exits without serving;
+// production compose runs it before the API starts. With nothing pending it changes nothing.
+if (args.Contains("--migrate"))
+{
+    try
+    {
+        await using var scope = app.Services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<TiltGuardDbContext>().Database.MigrateAsync();
+        app.Logger.LogInformation("Database schema is up to date.");
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogCritical(ex, "Database migration failed.");
+        Environment.ExitCode = 1;   // keeps the API from starting
+    }
+
+    await app.DisposeAsync();   // flushes the console logger
+    return;
+}
+
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {
@@ -203,10 +221,14 @@ app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 
-// Anonymous and unversioned: container orchestrators probe it before any user
-// exists. It sits outside the "/api/v1" group so it never inherits its
-// RequireAuthorization() or its rate limit.
-app.MapHealthChecks("/health").AllowAnonymous();
+// Both probes are anonymous and sit outside the "/api/v1" group, so they never inherit its
+// RequireAuthorization() or a rate limit.
+// Liveness: 200 whenever the process can serve a request. Deliberately blind to the database, so a
+// Postgres blip is never read as "the API needs restarting".
+app.MapHealthChecks("/health", new HealthCheckOptions { Predicate = _ => false }).AllowAnonymous();
+// Readiness: 503 until the database is reachable and fully migrated.
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") })
+    .AllowAnonymous();
 
 app.MapHub<TiltHub>("/hubs/tilt").RequireRateLimiting("default");
 

@@ -67,4 +67,6 @@ USER $APP_UID
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
+# With the argument `--migrate` this applies pending EF Core migrations and exits instead of
+# serving: that is the `migrate` service in docker-compose.prod.yml.
 ENTRYPOINT ["dotnet", "TiltGuard.API.dll"]

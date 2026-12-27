@@ -138,7 +138,7 @@ Three in a row lock the app.
 
 - [ ] **D1. No upgrade buttons** on the Dashboard, History or Settings, Free or Pro.
 - [ ] **D2. Deep link.** With the app closed, then again with it open, run
-  `adb shell am start -W -a android.intent.action.VIEW -d "mobile://paywall" app.tiltguard.mobile`.
+  `adb shell am start -W -a android.intent.action.VIEW -d "tiltguard://paywall" app.tiltguard.mobile`.
   Expected: no paywall either time.
 - [ ] **D3. Webhook upgrade.** Signed in as a Free account, send a test event (the header is
   `RevenueCat:WebhookAuthHeader` from your `appsettings.Development.json`):

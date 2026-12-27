@@ -159,6 +159,9 @@ jobs:
       #
       # Required secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY,
       #                   DEPLOY_PATH, DEPLOY_KNOWN_HOSTS
+      # The server needs backend/.env.prod, .env.prod.db and .env.prod.caddy, created once by hand.
+      # Images are built and the database migrated while the old API is still serving, so a
+      # build or migration that fails leaves it running.
       - name: Deploy over SSH
         if: steps.guard.outputs.configured == 'true'
         env:
@@ -184,7 +187,10 @@ jobs:
              cd '${DEPLOY_PATH}' && \
              git fetch --all && git reset --hard origin/main && \
              cd backend && \
-             docker compose -f docker-compose.prod.yml up -d --build && \
+             docker compose -f docker-compose.prod.yml build && \
+             docker compose -f docker-compose.prod.yml run --rm -T migrate && \
+             docker compose -f docker-compose.prod.yml up -d --remove-orphans && \
+             docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate caddy && \
              docker image prune -f"
 
       - name: Verify the deployment is healthy
@@ -192,17 +198,22 @@ jobs:
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          # Ask the host itself, so this works whether or not 8080 is exposed
-          # publicly. A deploy that leaves /health failing should fail the run.
+          # Checked from the host itself, in two steps: the API is ready (database reachable and
+          # migrated), then the same answer comes back over HTTPS through Caddy with a
+          # certificate curl accepts.
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "for i in \$(seq 1 30); do \
-               curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && exit 0; \
-               sleep 2; \
-             done; \
-             echo 'health check never passed'; exit 1"
+            "cd '${DEPLOY_PATH}/backend' || exit 1; \
+             ready() { docker compose -f docker-compose.prod.yml exec -T api curl -fsS http://127.0.0.1:8080/health/ready >/dev/null 2>&1; }; \
+             for i in \$(seq 1 30); do ready && break; sleep 2; done; \
+             ready || { echo 'readiness check never passed'; exit 1; }; \
+             . ./.env.prod.caddy; \
+             curl -fsS -o /dev/null --retry 20 --retry-delay 3 --retry-all-errors \
+               --resolve \"\$API_DOMAIN:443:127.0.0.1\" \"https://\$API_DOMAIN/health/ready\" \
+               || { echo 'HTTPS check through Caddy failed'; exit 1; }"
 
       - name: Scrub the deploy key
         if: always()
