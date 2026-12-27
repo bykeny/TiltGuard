@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   backend:
-    name: Backend · build
+    name: Backend · build & test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,19 +37,14 @@ jobs:
         working-directory: backend
         run: dotnet build -c Release --no-restore -warnaserror
 
+      # The integration tests start their own Postgres with Testcontainers, on a random port,
+      # using the Docker engine that ubuntu-latest already runs. So no `services:` block.
       - name: Test
         working-directory: backend
-        run: |
-          # dotnet test errors out when a solution contains no test project, so
-          # look before leaping. Delete this guard once a test project lands.
-          if find . -name '*.Tests.csproj' -o -name '*Tests.csproj' | grep -q .; then
-            dotnet test -c Release --no-build --verbosity normal
-          else
-            echo "::notice::No test projects found; skipping dotnet test."
-          fi
+        run: dotnet test -c Release --no-build --verbosity normal
 
   mobile:
-    name: Mobile · lint & typecheck
+    name: Mobile · lint, typecheck & test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +67,10 @@ jobs:
       - name: Lint
         working-directory: mobile
         run: npx expo lint
+
+      - name: Test
+        working-directory: mobile
+        run: npm test -- --ci
 
   docker:
     name: Docker · image build

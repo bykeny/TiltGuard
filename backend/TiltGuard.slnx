@@ -5,4 +5,5 @@
     <Platform Name="x86" />
   </Configurations>
   <Project Path="TiltGuard.API/TiltGuard.API.csproj" />
+  <Project Path="TiltGuard.API.Tests/TiltGuard.API.Tests.csproj" />
 </Solution>
