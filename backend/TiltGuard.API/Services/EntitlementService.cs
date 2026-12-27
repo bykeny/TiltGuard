@@ -17,10 +17,14 @@ public enum WebhookProcessingResult
     /// This event.id was already in the ledger — a redelivery. Nothing re-applied.
     Duplicate,
 
+    /// Recorded, but not ours to act on: another entitlement, a sandbox event, or an event older
+    /// than the one that set the current status.
+    Ignored,
+
     /// app_user_id matched no user. Recorded and dropped; redelivering will not help.
     UnknownUser,
 
-    /// Optimistic concurrency lost 3 times. Nothing was committed, so this one *must* be retried.
+    /// A concurrent write kept winning. Nothing was committed, so this one *must* be retried.
     Conflict,
 }
 
@@ -45,6 +49,8 @@ public sealed class EntitlementService(
             ?? throw new ArgumentException("Envelope has no event body.", nameof(envelope));
         var eventId = e.Id ?? throw new ArgumentException("Event has no id.", nameof(envelope));
         var eventType = e.Type ?? throw new ArgumentException("Event has no type.", nameof(envelope));
+        var occurredAt = DateTimeOffset.FromUnixTimeMilliseconds(
+            e.EventTimestampMs ?? throw new ArgumentException("Event has no timestamp.", nameof(envelope)));
 
         // EnableRetryOnFailure means EF's execution strategy owns retries, and a manually-opened
         // transaction has to be wrapped through it or EF throws at runtime. A retry re-runs the
@@ -80,64 +86,158 @@ public sealed class EntitlementService(
                 return WebhookProcessingResult.Duplicate;
             }
 
+            // From here on the ledger row commits whatever the outcome, except a lost race:
+            // redelivering an event that was ignored, or that matches nobody, changes nothing.
+            if (IsDisallowedSandboxEvent(e))
+            {
+                logger.LogInformation("RevenueCat event {EventId} ({EventType}) is not a production event; ignoring.", eventId, eventType);
+                await tx.CommitAsync(ct);
+                return WebhookProcessingResult.Ignored;
+            }
+
             // 2) Optimistic-concurrency update loop on the user row (xmin token, §6.4).
             for (var attempt = 1; ; attempt++)
             {
-                var user = await ResolveUserAsync(e.AppUserId, ct);
-                if (user is null)
-                {
-                    logger.LogWarning(
-                        "RevenueCat event {EventId} ({EventType}): no user matches app_user_id {AppUserId}.",
-                        eventId, eventType, e.AppUserId);
-
-                    // The ledger row still commits: replaying this delivery would resolve to the
-                    // same nobody, so swallowing the retry is the correct end state.
-                    await tx.CommitAsync(ct);
-                    return WebhookProcessingResult.UnknownUser;
-                }
-
-                // First entitlement sync is what links the RevenueCat id to the account (§6.1).
-                user.RevenueCatAppUserId ??= e.AppUserId;
-
-                var mapped = MapStatus(eventType);
-                if (mapped is { } nextStatus)
-                {
-                    user.PremiumStatus = nextStatus;
-                }
-
+                // EF guards this SaveChanges with a savepoint inside the open transaction, so a
+                // failed attempt leaves the ledger insert intact and the transaction usable.
                 try
                 {
+                    var result = eventType.Equals("TRANSFER", StringComparison.OrdinalIgnoreCase)
+                        ? await ApplyTransferAsync(e, occurredAt, ct)
+                        : await ApplyStatusEventAsync(e, eventType, occurredAt, ct);
+
                     await db.SaveChangesAsync(ct);
                     await tx.CommitAsync(ct);
 
-                    logger.LogInformation(
-                        "RevenueCat event {EventId} ({EventType}) applied to user {UserId}: premium status {Status}.",
-                        eventId, eventType, user.Id, user.PremiumStatus);
+                    logger.LogInformation("RevenueCat event {EventId} ({EventType}): {Result}.", eventId, eventType, result);
+                    return result;
+                }
+                // The unique violation is another account linking the same RevenueCat id between
+                // our check and our write; a second look resolves it.
+                catch (DbUpdateException ex) when (ex is DbUpdateConcurrencyException || IsUniqueViolation(ex))
+                {
+                    if (attempt < MaxConcurrencyAttempts)
+                    {
+                        db.ChangeTracker.Clear();
+                        await Task.Delay(TimeSpan.FromMilliseconds(50 * attempt), ct);
+                        continue;
+                    }
 
-                    return WebhookProcessingResult.Processed;
-                }
-                catch (DbUpdateConcurrencyException) when (attempt < MaxConcurrencyAttempts)
-                {
-                    // Someone else moved xmin. Reload and re-apply the state map — the map is
-                    // monotone per event, so replaying it is safe.
-                    db.ChangeTracker.Clear();
-                    await Task.Delay(TimeSpan.FromMilliseconds(50 * attempt), ct);
-                }
-                catch (DbUpdateConcurrencyException ex)
-                {
                     // Out of attempts. Roll the ledger back too, so the event is not recorded as
                     // processed when it was not — the endpoint answers non-2xx and RevenueCat
                     // redelivers into a clean slate.
                     await tx.RollbackAsync(ct);
                     logger.LogError(
                         ex,
-                        "RevenueCat event {EventId}: lost optimistic concurrency {Attempts} times; rolled back for redelivery.",
+                        "RevenueCat event {EventId}: lost a concurrent update {Attempts} times; rolled back for redelivery.",
                         eventId, MaxConcurrencyAttempts);
 
                     return WebhookProcessingResult.Conflict;
                 }
             }
         });
+    }
+
+    private async Task<WebhookProcessingResult> ApplyStatusEventAsync(
+        RevenueCatEventBody e, string eventType, DateTimeOffset occurredAt, CancellationToken ct)
+    {
+        // An event about some other product says nothing about Pro. Its expiry in particular must
+        // not take Pro away.
+        var nextStatus = MapStatus(eventType);
+        if (nextStatus is not null && e.EntitlementIds?.Contains(options.Value.EntitlementId) != true)
+            return WebhookProcessingResult.Ignored;
+
+        var user = await ResolveUserAsync(e.AppUserId, ct);
+        if (user is null)
+        {
+            logger.LogWarning("RevenueCat event {EventId} ({EventType}): no user matches app_user_id {AppUserId}.",
+                e.Id, eventType, e.AppUserId);
+            return WebhookProcessingResult.UnknownUser;
+        }
+
+        await LinkRevenueCatIdAsync(user, e.AppUserId!, ct);
+
+        if (nextStatus is not { } status)
+            return WebhookProcessingResult.Processed;
+
+        return TrySetStatus(user, status, occurredAt)
+            ? WebhookProcessingResult.Processed
+            : WebhookProcessingResult.Ignored;
+    }
+
+    // Purchases moved between accounts. This is the only event RevenueCat sends about it, so Pro
+    // has to move here: otherwise the old account would keep it forever, because the eventual
+    // EXPIRATION is addressed to the new one.
+    private async Task<WebhookProcessingResult> ApplyTransferAsync(
+        RevenueCatEventBody e, DateTimeOffset occurredAt, CancellationToken ct)
+    {
+        var to = await ResolveUsersAsync(e.TransferredTo, ct);
+        var from = (await ResolveUsersAsync(e.TransferredFrom, ct)).Except(to).ToList();
+
+        if (to.Count == 0 && from.Count == 0)
+        {
+            logger.LogWarning("RevenueCat event {EventId} (TRANSFER): no user matches either side.", e.Id);
+            return WebhookProcessingResult.UnknownUser;
+        }
+
+        var moved = PremiumStatus.Free;
+        foreach (var user in from)
+        {
+            var previous = user.PremiumStatus;
+
+            // Stamped even when there was nothing to move, so a late purchase event from before the
+            // transfer cannot hand Pro back to the account that gave it up.
+            var next = previous.HasProAccess() ? PremiumStatus.Free : previous;
+            if (TrySetStatus(user, next, occurredAt) && previous.HasProAccess() && moved != PremiumStatus.Premium)
+                moved = previous;
+        }
+
+        if (moved.HasProAccess())
+        {
+            // Never a downgrade: a receiver who is already Pro stays exactly as they are.
+            foreach (var user in to.Where(u => !u.PremiumStatus.HasProAccess()))
+                TrySetStatus(user, moved, occurredAt);
+        }
+
+        return WebhookProcessingResult.Processed;
+    }
+
+    // False, changing nothing, when a newer event already decided this user's status.
+    private static bool TrySetStatus(User user, PremiumStatus status, DateTimeOffset occurredAt)
+    {
+        if (user.RevenueCatLastEventAt > occurredAt)
+            return false;
+
+        user.PremiumStatus = status;
+        user.RevenueCatLastEventAt = occurredAt;
+        return true;
+    }
+
+    // First entitlement sync is what links the RevenueCat id to the account (§6.1).
+    private async Task LinkRevenueCatIdAsync(User user, string appUserId, CancellationToken ct)
+    {
+        if (user.RevenueCatAppUserId is not null)
+            return;
+
+        if (await db.Users.AnyAsync(u => u.RevenueCatAppUserId == appUserId && u.Id != user.Id, ct))
+        {
+            logger.LogWarning("RevenueCat id {AppUserId} is already linked to another account; not linking it to {UserId}.",
+                appUserId, user.Id);
+            return;
+        }
+
+        user.RevenueCatAppUserId = appUserId;
+    }
+
+    // Documented as always present on every type but TRANSFER, so a missing value elsewhere is not
+    // given the benefit of the doubt.
+    private bool IsDisallowedSandboxEvent(RevenueCatEventBody e)
+    {
+        if (options.Value.AllowSandboxEvents)
+            return false;
+
+        var isUnlabelledTransfer = e.Environment is null && "TRANSFER".Equals(e.Type, StringComparison.OrdinalIgnoreCase);
+        return !isUnlabelledTransfer && !"PRODUCTION".Equals(e.Environment, StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<EntitlementsResponse?> GetEntitlementsAsync(Guid userId, CancellationToken ct)
@@ -150,9 +250,7 @@ public sealed class EntitlementService(
         if (status is not { } premiumStatus)
             return null;
 
-        // §6.5's RequirePremium definition: grace_period still has access — that is the entire
-        // point of a grace period, so it must not be treated as lapsed here.
-        var isActive = premiumStatus is PremiumStatus.Premium or PremiumStatus.GracePeriod;
+        var isActive = premiumStatus.HasProAccess();
 
         return new EntitlementsResponse
         {
@@ -168,9 +266,9 @@ public sealed class EntitlementService(
     }
 
     /// §6.3 event -> premium_status map. Null means "leave the status alone":
-    /// CANCELLATION keeps access until the subscription actually expires, SUBSCRIBER_ALIAS and
-    /// TRANSFER only re-resolve the app_user_id mapping, and an unrecognised type must never
-    /// silently downgrade a paying user.
+    /// CANCELLATION keeps access until the subscription actually expires, SUBSCRIBER_ALIAS only
+    /// re-resolves the app_user_id mapping, and an unrecognised type must never silently downgrade
+    /// a paying user. TRANSFER never gets here; see ApplyTransferAsync.
     private static PremiumStatus? MapStatus(string eventType) => eventType.ToUpperInvariant() switch
     {
         "INITIAL_PURCHASE" or "RENEWAL" or "UNCANCELLATION" or "PRODUCT_CHANGE" => PremiumStatus.Premium,
@@ -190,8 +288,25 @@ public sealed class EntitlementService(
         // matches no row, so the lookup falls through to the linked-id comparison alone.
         Guid.TryParse(appUserId, out var candidateId);
 
-        return await db.Users.FirstOrDefaultAsync(
-            u => u.RevenueCatAppUserId == appUserId || u.Id == candidateId, ct);
+        // Both comparisons can match, on two different accounts. The app logs in to RevenueCat with
+        // the user's own id, so that match is the real one.
+        return await db.Users
+            .Where(u => u.RevenueCatAppUserId == appUserId || u.Id == candidateId)
+            .OrderByDescending(u => u.Id == candidateId)
+            .FirstOrDefaultAsync(ct);
+    }
+
+    // Distinct because EF returns the same tracked instance for the same row.
+    private async Task<List<User>> ResolveUsersAsync(string[]? appUserIds, CancellationToken ct)
+    {
+        var users = new List<User>();
+        foreach (var appUserId in appUserIds ?? [])
+        {
+            if (await ResolveUserAsync(appUserId, ct) is { } user && !users.Contains(user))
+                users.Add(user);
+        }
+
+        return users;
     }
 
     private static bool IsUniqueViolation(DbUpdateException ex) =>

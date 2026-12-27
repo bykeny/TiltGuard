@@ -5,6 +5,7 @@ public class MatchLog
     public Guid Id { get; init; } = Guid.NewGuid();
     public required Guid SessionId { get; init; }
     public required Guid UserId { get; init; }            // denormalized, see DDL comment
+    public Guid? ClientMatchId { get; init; }             // idempotency key, unique per session
     public required MatchOutcome MatchOutcome { get; init; }
     public required decimal PerformanceScore { get; init; }   // 0-100
     public required short PreMatchTiltLevel { get; init; }    // 1-5

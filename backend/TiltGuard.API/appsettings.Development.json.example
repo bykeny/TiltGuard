@@ -7,10 +7,11 @@
     "Issuer": "https://api.tiltguard.app",
     "Audience": "tiltguard-mobile",
     "AccessTokenLifetimeMinutes": 15,
-    "RefreshTokenLifetimeDays": 7
+    "RefreshTokenLifetimeDays": 45
   },
   "RevenueCat": {
     "WebhookAuthHeader": "<any-value-for-local-webhook-tests>",
-    "EntitlementId": "tiltguard_pro"
+    "EntitlementId": "tiltguard_pro",
+    "AllowSandboxEvents": true
   }
 }

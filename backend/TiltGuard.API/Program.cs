@@ -1,10 +1,11 @@
-using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
+using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -23,6 +24,30 @@ var builder = WebApplication.CreateBuilder(args);
 // Add services to the container.
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
+
+builder.Services.AddExceptionHandler<ApiExceptionHandler>();
+// Off by default outside Development, where a malformed body would become a bare 400 instead of
+// reaching ApiExceptionHandler and getting an error code.
+builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+// An explicit null for a non-nullable field is a 400, not a NullReferenceException further in.
+builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.RespectNullableAnnotations = true);
+
+// X-Forwarded-* is honoured only when the direct peer is a configured proxy. With nothing
+// configured the headers are ignored, so a client cannot spoof its way around the per-IP limit.
+var knownProxies = builder.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [];
+var knownNetworks = builder.Configuration.GetSection("ForwardedHeaders:KnownNetworks").Get<string[]>() ?? [];
+var trustForwardedHeaders = knownProxies.Length + knownNetworks.Length > 0;
+if (trustForwardedHeaders)
+{
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        options.KnownProxies.Clear();       // drop the implicit loopback trust
+        options.KnownIPNetworks.Clear();
+        foreach (var proxy in knownProxies) options.KnownProxies.Add(IPAddress.Parse(proxy));
+        foreach (var network in knownNetworks) options.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(network));
+    });
+}
 
 var dataSourceBuilder = new NpgsqlDataSourceBuilder(
     builder.Configuration.GetConnectionString("TiltGuard"));
@@ -50,10 +75,16 @@ builder.Services.AddDbContextPool<TiltGuardDbContext>(o =>
 
 builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection(JwtOptions.SectionName));
 builder.Services.Configure<RevenueCatOptions>(builder.Configuration.GetSection(RevenueCatOptions.SectionName));
+builder.Services.AddSingleton<IValidateOptions<TiltEngineOptions>, TiltEngineOptionsValidator>();
+builder.Services.AddOptions<TiltEngineOptions>()
+    .BindConfiguration(TiltEngineOptions.SectionName)
+    .ValidateOnStart();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IEntitlementService, EntitlementService>();
 builder.Services.AddScoped<ITiltCalculationEngine, TiltCalculationEngine>();
 builder.Services.AddScoped<ISessionService, SessionService>();
+builder.Services.AddScoped<IHistoryService, HistoryService>();
+builder.Services.AddScoped<ICooldownService, CooldownService>();
 builder.Services.AddHostedService<CooldownWatchdog>();
 
 builder.Services.AddSignalR();
@@ -114,6 +145,13 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 
                 return Task.CompletedTask;
             },
+            OnAuthenticationFailed = context =>
+            {
+                if (context.Exception is SecurityTokenExpiredException)
+                    context.HttpContext.Items[ApiErrors.AuthFailureCodeKey] = "TOKEN_EXPIRED";
+
+                return Task.CompletedTask;
+            },
         };
     });
 
@@ -121,22 +159,26 @@ builder.Services.AddAuthorization();
 
 builder.Services.AddRateLimiter(options =>
 {
-    // Policy "auth": 10 requests/minute/IP on /api/v1/auth/* (§1.3 rate limiting table).
-    options.AddFixedWindowLimiter("auth", limiterOptions =>
-    {
-        limiterOptions.PermitLimit = 10;
-        limiterOptions.Window = TimeSpan.FromMinutes(1);
-        limiterOptions.QueueLimit = 0;
-        limiterOptions.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
-    });
+    // §1.3 rate limiting table. "auth": 10 requests/minute per client IP.
+    options.AddPolicy("auth", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(ClientIp(httpContext), _ => PerMinute(10)));
 
+    // "default": 120 requests/minute per user. Requests without a valid token are partitioned by
+    // IP, so they are still bounded and never consume a real user's budget.
+    options.AddPolicy("default", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.User.FindFirstValue(JwtRegisteredClaimNames.Sub) is { } userId
+                ? $"user:{userId}"
+                : $"ip:{ClientIp(httpContext)}",
+            _ => PerMinute(120)));
+
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.OnRejected = async (context, ct) =>
     {
-        context.HttpContext.Response.ContentType = "application/json";
-        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-        await context.HttpContext.Response.WriteAsJsonAsync(
-            BuildErrorEnvelope("RATE_LIMITED", "Too many requests. Please try again later.", context.HttpContext),
-            cancellationToken: ct);
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            context.HttpContext.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString();
+
+        await ApiErrors.WriteForStatusCodeAsync(context.HttpContext);
     };
 });
 
@@ -148,17 +190,25 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
 }
 
+if (trustForwardedHeaders)
+{
+    app.UseForwardedHeaders();
+}
+
+app.UseExceptionHandler(_ => { });
+app.UseStatusCodePages(context => ApiErrors.WriteForStatusCodeAsync(context.HttpContext));
 app.UseHttpsRedirection();
-app.UseRateLimiter();
 app.UseAuthentication();
+// After authentication (unlike §1.3's listed order): the per-user policy needs the user's id.
+app.UseRateLimiter();
 app.UseAuthorization();
 
 // Anonymous and unversioned: container orchestrators probe it before any user
 // exists. It sits outside the "/api/v1" group so it never inherits its
-// RequireAuthorization().
+// RequireAuthorization() or its rate limit.
 app.MapHealthChecks("/health").AllowAnonymous();
 
-app.MapHub<TiltHub>("/hubs/tilt");
+app.MapHub<TiltHub>("/hubs/tilt").RequireRateLimiting("default");
 
 var auth = app.MapGroup("/api/v1/auth").RequireRateLimiting("auth");
 
@@ -192,12 +242,7 @@ auth.MapPost("/refresh", async (RefreshRequest request, IAuthService authService
 {
     try
     {
-        var header = httpContext.Request.Headers.Authorization.ToString();
-        var expiredAccessToken = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
-            ? header["Bearer ".Length..]
-            : null;
-
-        var result = await authService.RefreshAsync(request, expiredAccessToken, ct);
+        var result = await authService.RefreshAsync(request, ReadBearerToken(httpContext), ct);
         return Results.Ok(result);
     }
     catch (AuthException ex)
@@ -206,7 +251,20 @@ auth.MapPost("/refresh", async (RefreshRequest request, IAuthService authService
     }
 });
 
-var api = app.MapGroup("/api/v1").RequireAuthorization();
+auth.MapPost("/logout", async (IAuthService authService, HttpContext httpContext, CancellationToken ct) =>
+{
+    try
+    {
+        await authService.LogoutAsync(ReadBearerToken(httpContext), ct);
+        return Results.NoContent();
+    }
+    catch (AuthException ex)
+    {
+        return ToErrorResult(ex, httpContext);
+    }
+});
+
+var api = app.MapGroup("/api/v1").RequireAuthorization().RequireRateLimiting("default");
 
 api.MapPost("/sessions/start", async (StartSessionRequest request, ISessionService sessionService, ClaimsPrincipal user, HttpContext httpContext, CancellationToken ct) =>
 {
@@ -256,6 +314,19 @@ api.MapPost("/matches/log", async (LogMatchRequest request, ISessionService sess
     }
 });
 
+api.MapGet("/matches/history", async (IHistoryService history, ClaimsPrincipal user, HttpContext httpContext, CancellationToken ct,
+    int page = 1, int pageSize = HistoryService.DefaultPageSize) =>
+{
+    try
+    {
+        return Results.Ok(await history.GetMatchHistoryAsync(GetUserId(user), page, pageSize, ct));
+    }
+    catch (SessionException ex)
+    {
+        return ToSessionErrorResult(ex, httpContext);
+    }
+});
+
 api.MapGet("/me/entitlements", async (IEntitlementService entitlements, ClaimsPrincipal user, HttpContext httpContext, CancellationToken ct) =>
 {
     // Read from the database, not from the JWT's "premium" claim: the claim is a snapshot taken
@@ -265,11 +336,11 @@ api.MapGet("/me/entitlements", async (IEntitlementService entitlements, ClaimsPr
     var result = await entitlements.GetEntitlementsAsync(GetUserId(user), ct);
 
     return result is null
-        ? Results.Json(BuildErrorEnvelope("NOT_FOUND", "User not found.", httpContext), statusCode: StatusCodes.Status404NotFound)
+        ? Results.Json(ApiErrors.Envelope("NOT_FOUND", "User not found.", httpContext), statusCode: StatusCodes.Status404NotFound)
         : Results.Ok(result);
 });
 
-// Anonymous, secret-gated (§6.2). Deliberately outside the "auth" rate-limit policy: throttling
+// Anonymous, secret-gated (§6.2). Deliberately outside every rate-limit policy: throttling
 // RevenueCat's delivery retries by IP would drop legitimate billing events on the floor.
 app.MapPost("/api/v1/webhooks/revenuecat", async (
     RevenueCatEvent envelope,
@@ -279,6 +350,8 @@ app.MapPost("/api/v1/webhooks/revenuecat", async (
     ILoggerFactory loggerFactory,
     CancellationToken ct) =>
 {
+    const long MaxUnixMilliseconds = 253_402_300_799_999; // DateTimeOffset.MaxValue
+
     var logger = loggerFactory.CreateLogger("RevenueCatWebhook");
     var configured = revenueCatOptions.Value.WebhookAuthHeader;
 
@@ -300,12 +373,19 @@ app.MapPost("/api/v1/webhooks/revenuecat", async (
     // parser for shape differences.
     if (string.IsNullOrWhiteSpace(envelope.Event?.Id) || string.IsNullOrWhiteSpace(envelope.Event.Type))
         return Results.Json(
-            BuildErrorEnvelope("VALIDATION_FAILED", "event.id and event.type are required.", httpContext),
+            ApiErrors.Envelope("VALIDATION_FAILED", "event.id and event.type are required.", httpContext),
             statusCode: StatusCodes.Status400BadRequest);
 
     if (envelope.Event.Id.Length > 64 || envelope.Event.Type.Length > 48)
         return Results.Json(
-            BuildErrorEnvelope("VALIDATION_FAILED", "event.id or event.type exceeds the supported length.", httpContext),
+            ApiErrors.Envelope("VALIDATION_FAILED", "event.id or event.type exceeds the supported length.", httpContext),
+            statusCode: StatusCodes.Status400BadRequest);
+
+    // Always sent by RevenueCat. Without it an event cannot be ordered against the others, and
+    // guessing could let a stale one overwrite a newer status.
+    if (envelope.Event.EventTimestampMs is not (> 0 and <= MaxUnixMilliseconds))
+        return Results.Json(
+            ApiErrors.Envelope("VALIDATION_FAILED", "event.event_timestamp_ms is required and must be a valid timestamp.", httpContext),
             statusCode: StatusCodes.Status400BadRequest);
 
     var result = await entitlements.ProcessAsync(envelope, ct);
@@ -324,19 +404,28 @@ app.Run();
 static Guid GetUserId(ClaimsPrincipal user) =>
     Guid.Parse(user.FindFirstValue(JwtRegisteredClaimNames.Sub)!);
 
-static object BuildErrorEnvelope(string code, string message, HttpContext httpContext, object? details = null) => new
+static string? ReadBearerToken(HttpContext httpContext)
 {
-    error = new
-    {
-        code,
-        message,
-        traceId = Activity.Current?.Id ?? httpContext.TraceIdentifier,
-        details,
-    }
+    var header = httpContext.Request.Headers.Authorization.ToString();
+    return header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header["Bearer ".Length..] : null;
+}
+
+static string ClientIp(HttpContext httpContext)
+{
+    var address = httpContext.Connection.RemoteIpAddress;
+    // A dual-stack socket reports IPv4 clients as ::ffff:a.b.c.d; both spellings are one client.
+    return (address is { IsIPv4MappedToIPv6: true } ? address.MapToIPv4() : address)?.ToString() ?? "unknown";
+}
+
+static FixedWindowRateLimiterOptions PerMinute(int permits) => new()
+{
+    PermitLimit = permits,
+    Window = TimeSpan.FromMinutes(1),
+    QueueLimit = 0,
 };
 
 static IResult ToErrorResult(AuthException ex, HttpContext httpContext) =>
-    Results.Json(BuildErrorEnvelope(ex.Code, ex.Message, httpContext, ex.Details), statusCode: ex.StatusCode);
+    Results.Json(ApiErrors.Envelope(ex.Code, ex.Message, httpContext, ex.Details), statusCode: ex.StatusCode);
 
 static IResult ToSessionErrorResult(SessionException ex, HttpContext httpContext) =>
-    Results.Json(BuildErrorEnvelope(ex.Code, ex.Message, httpContext, ex.Details), statusCode: ex.StatusCode);
+    Results.Json(ApiErrors.Envelope(ex.Code, ex.Message, httpContext, ex.Details), statusCode: ex.StatusCode);

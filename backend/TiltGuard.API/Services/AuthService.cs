@@ -22,10 +22,17 @@ public interface IAuthService
     // header). It identifies WHICH user's row to check/rotate/revoke — see the design note above
     // TryExtractUserId for why this is required rather than optional.
     Task<RefreshTokenResponse> RefreshAsync(RefreshRequest request, string? expiredAccessToken, CancellationToken ct);
+
+    // Revokes the account's refresh token (§1.3.5). Accepts an expired access token, exactly like
+    // RefreshAsync: a user signing out after the 15-minute access lifetime must not have to mint a
+    // fresh pair first just to throw it away.
+    Task LogoutAsync(string? accessToken, CancellationToken ct);
 }
 
 public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtOptions) : IAuthService
 {
+    private const int MaxRefreshAttempts = 3;
+
     private readonly JwtOptions _jwt = jwtOptions.Value;
 
     private static readonly Regex EmailPattern = new(@"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$", RegexOptions.Compiled);
@@ -88,7 +95,11 @@ public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtO
         return ToAuthTokenResponse(user, accessToken, accessExpiry, rawRefresh, refreshExpiry);
     }
 
-    public async Task<RefreshTokenResponse> RefreshAsync(RefreshRequest request, string? expiredAccessToken, CancellationToken ct)
+    public Task<RefreshTokenResponse> RefreshAsync(RefreshRequest request, string? expiredAccessToken, CancellationToken ct) =>
+        RefreshAsync(request, expiredAccessToken, attempt: 1, ct);
+
+    private async Task<RefreshTokenResponse> RefreshAsync(
+        RefreshRequest request, string? expiredAccessToken, int attempt, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.RefreshToken))
             throw new AuthException("VALIDATION_FAILED", "refreshToken is required.", StatusCodes.Status400BadRequest,
@@ -115,9 +126,7 @@ public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtO
             // Reuse/replay detected: a token hash was presented for this user that does not
             // match what's currently on file. Nuclear option - revoke every active session for
             // this user rather than trying to guess which one is legitimate (§1.3.4).
-            user.RefreshToken = null;
-            user.RefreshTokenExpiry = null;
-            await db.SaveChangesAsync(ct);
+            await RevokeRefreshTokenAsync(user.Id, ct);
             throw new AuthException("REFRESH_REUSE_DETECTED",
                 "Refresh token reuse detected. All sessions for this account have been revoked.",
                 StatusCodes.Status401Unauthorized);
@@ -130,7 +139,19 @@ public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtO
         var (rawRefresh, refreshHash, refreshExpiry) = GenerateRefreshToken();
         user.RefreshToken = refreshHash;
         user.RefreshTokenExpiry = refreshExpiry;
-        await db.SaveChangesAsync(ct);
+
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException) when (attempt < MaxRefreshAttempts)
+        {
+            // The row moved between the read and the write (a logout, a webhook, another refresh).
+            // Judge the token again against the new row: after a logout this is a 401, never a
+            // rotation that quietly undoes it.
+            db.ChangeTracker.Clear();
+            return await RefreshAsync(request, expiredAccessToken, attempt + 1, ct);
+        }
 
         var (accessToken, accessExpiry) = GenerateAccessToken(user);
         return new RefreshTokenResponse
@@ -141,6 +162,24 @@ public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtO
             RefreshTokenExpiresAtUtc = refreshExpiry,
         };
     }
+
+    public async Task LogoutAsync(string? accessToken, CancellationToken ct)
+    {
+        var userId = TryExtractUserId(accessToken)
+            ?? throw new AuthException("UNAUTHORIZED", "A valid access token (may be expired) is required.",
+                StatusCodes.Status401Unauthorized);
+
+        await RevokeRefreshTokenAsync(userId, ct);
+    }
+
+    // A direct UPDATE rather than load-and-save: it needs no xmin check, so a revocation cannot
+    // fail because something else touched the row, and repeating it is harmless.
+    private Task RevokeRefreshTokenAsync(Guid userId, CancellationToken ct) =>
+        db.Users
+            .Where(u => u.Id == userId)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(u => u.RefreshToken, (string?)null)
+                .SetProperty(u => u.RefreshTokenExpiry, (DateTimeOffset?)null), ct);
 
     // The refresh_token column stores exactly one hash per user (rotated in place on every use),
     // so a bare "hash the presented token and look it up" cannot identify a candidate row once a
@@ -175,7 +214,8 @@ public sealed class AuthService(TiltGuardDbContext db, IOptions<JwtOptions> jwtO
             var sub = principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
             return Guid.TryParse(sub, out var id) ? id : null;
         }
-        catch (SecurityTokenException)
+        // A string that is not a JWT at all surfaces as an ArgumentException subclass.
+        catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
         {
             return null;
         }

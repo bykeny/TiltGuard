@@ -48,7 +48,9 @@ public class TiltGuardDbContext(DbContextOptions<TiltGuardDbContext> options)
             // from what snake_case naming convention would derive from RevenueCatAppUserId
             // ("revenue_cat_app_user_id"); pin the column name explicitly so migrations and
             // the filtered index predicate below stay byte-equivalent to the DDL.
-            e.Property(u => u.RevenueCatAppUserId).HasColumnName("revenuecat_app_user_id");
+            e.Property(u => u.RevenueCatAppUserId).HasColumnName("revenuecat_app_user_id")
+             .HasMaxLength(User.RevenueCatAppUserIdMaxLength);
+            e.Property(u => u.RevenueCatLastEventAt).HasColumnName("revenuecat_last_event_at");
             e.HasIndex(u => u.RevenueCatAppUserId).IsUnique()
              .HasFilter("revenuecat_app_user_id IS NOT NULL")
              .HasDatabaseName("ux_users_revenuecat_id");
@@ -81,6 +83,11 @@ public class TiltGuardDbContext(DbContextOptions<TiltGuardDbContext> options)
              .HasDatabaseName("ix_match_logs_user_logged_desc");
             e.HasIndex(m => new { m.SessionId, m.LoggedAt }).IsDescending(false, true)
              .HasDatabaseName("ix_match_logs_session_logged_desc");
+            e.HasIndex(m => new { m.SessionId, m.ClientMatchId }).IsUnique()
+             .HasFilter("client_match_id IS NOT NULL")
+             .HasDatabaseName("ux_match_logs_session_client_match");
+            // No navigation: user_id is a denormalized copy, but it still has to point at a user.
+            e.HasOne<User>().WithMany().HasForeignKey(m => m.UserId);
             e.HasOne(m => m.Cooldown).WithOne(c => c.Match)
              .HasForeignKey<CooldownProtocol>(c => c.MatchId);
         });

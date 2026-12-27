@@ -29,6 +29,11 @@ Content-Type: application/json
 { "refreshToken": "{{refreshToken}}" }
 
 ###
+# Signs out: the refresh token above stops working. The access token may be expired.
+POST {{host}}/api/v1/auth/logout
+Authorization: Bearer {{accessToken}}
+
+###
 POST {{host}}/api/v1/sessions/start
 Authorization: Bearer {{accessToken}}
 Content-Type: application/json
@@ -46,6 +51,7 @@ Content-Type: application/json
 
 {
   "sessionId": "{{sessionId}}",
+  "clientMatchId": "{{$guid}}",
   "matchOutcome": "loss",
   "performanceScore": 40,
   "preMatchTiltLevel": 2,
@@ -58,6 +64,10 @@ Authorization: Bearer {{accessToken}}
 Content-Type: application/json
 
 { "sessionId": "{{sessionId}}" }
+
+###
+GET {{host}}/api/v1/matches/history?page=1&pageSize=20
+Authorization: Bearer {{accessToken}}
 
 ###
 GET {{host}}/api/v1/me/entitlements
@@ -74,6 +84,8 @@ Content-Type: application/json
     "id": "local-test-1",
     "type": "INITIAL_PURCHASE",
     "app_user_id": "paste-user-id",
+    "event_timestamp_ms": 1767225600000,
+    "environment": "PRODUCTION",
     "entitlement_ids": ["tiltguard_pro"]
   }
 }

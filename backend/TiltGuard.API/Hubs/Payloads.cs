@@ -10,7 +10,7 @@ namespace TiltGuard.Hubs;
 
 public sealed record RecommendedCooldownAction
 {
-    public required Guid CooldownId { get; init; }
+    public required Guid? CooldownId { get; init; }         // null for advice: there is nothing to confirm
     public required string StrategyType { get; init; }      // breathing | stretching | hydration
     public required int DurationSeconds { get; init; }
     public required bool IsMandatory { get; init; }
@@ -31,8 +31,17 @@ public sealed record CooldownLockPayload
     public required Guid CooldownId { get; init; }
     public required string StrategyType { get; init; }
     public required int DurationSeconds { get; init; }
-    public required DateTimeOffset LockExpiresAtUtc { get; init; }
+    public required DateTimeOffset StartedAtUtc { get; init; }
+    public required DateTimeOffset UnlockAtUtc { get; init; }       // ConfirmCooldownCompliance accepted from here
+    public required DateTimeOffset LockExpiresAtUtc { get; init; }  // 100% of the duration; still locked
+    public required DateTimeOffset AutoReleaseAtUtc { get; init; }  // the watchdog releases it, not complied
     public required string CoachMessage { get; init; }
+}
+
+public sealed record CooldownReleasePayload
+{
+    public required Guid CooldownId { get; init; }
+    public required bool ComplianceVerified { get; init; }  // false: released by the watchdog
 }
 
 public sealed record SessionStatePayload

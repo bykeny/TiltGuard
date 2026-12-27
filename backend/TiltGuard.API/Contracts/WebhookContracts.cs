@@ -38,6 +38,23 @@ public sealed record RevenueCatEventBody
     [JsonPropertyName("app_user_id")]
     public string? AppUserId { get; init; }
 
+    /// When the event happened. Redeliveries repeat the original value, so this - not arrival
+    /// order - says which of two events is newer.
+    [JsonPropertyName("event_timestamp_ms")]
+    public long? EventTimestampMs { get; init; }
+
+    /// SANDBOX | PRODUCTION.
+    [JsonPropertyName("environment")]
+    public string? Environment { get; init; }
+
+    /// TRANSFER only, which carries these instead of app_user_id and entitlement_ids.
+    [JsonPropertyName("transferred_from")]
+    public string[]? TransferredFrom { get; init; }
+
+    [JsonPropertyName("transferred_to")]
+    public string[]? TransferredTo { get; init; }
+
+    /// Null when the product is not mapped to any entitlement.
     [JsonPropertyName("entitlement_ids")]
     public string[]? EntitlementIds { get; init; }
 

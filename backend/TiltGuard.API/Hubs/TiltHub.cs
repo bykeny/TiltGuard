@@ -5,14 +5,14 @@ using TiltGuard.Services;
 namespace TiltGuard.Hubs;
 
 [Authorize]
-public sealed class TiltHub(ISessionService sessions) : Hub<ITiltClient>
+public sealed class TiltHub(ISessionService sessions, ICooldownService cooldowns) : Hub<ITiltClient>
 {
     // §4.3 group naming. Declared here and consumed by SessionService's push path (§4.4) so the
     // producer and the consumer of these groups can never drift apart.
     public static string SessionGroup(Guid sessionId) => $"session:{sessionId}";
 
     // Backed by SubClaimUserIdProvider, which reads the "sub" claim. Also the name of the
-    // per-user group joined below, so CooldownWatchdog's Clients.Group(userId.ToString())
+    // per-user group joined below, so CooldownService's Clients.Group(userId.ToString())
     // broadcasts keep landing.
     private Guid UserId =>
         Guid.TryParse(Context.UserIdentifier, out var userId)
@@ -22,7 +22,7 @@ public sealed class TiltHub(ISessionService sessions) : Hub<ITiltClient>
     public override async Task OnConnectedAsync()
     {
         // Group name is the raw "sub" claim string, which is the user Guid's default ToString()
-        // format (see AuthService.GenerateAccessToken) - CooldownWatchdog broadcasts to
+        // format (see AuthService.GenerateAccessToken) - CooldownService broadcasts to
         // Clients.Group(userId.ToString()) using that exact same format, so the two line up.
         var userId = Context.UserIdentifier;
         if (!string.IsNullOrEmpty(userId))
@@ -51,4 +51,19 @@ public sealed class TiltHub(ISessionService sessions) : Hub<ITiltClient>
     /// disconnect drops the membership on its own.
     public Task LeaveSession(Guid sessionId) =>
         Groups.RemoveFromGroupAsync(Context.ConnectionId, SessionGroup(sessionId), Context.ConnectionAborted);
+
+    /// Client claims the cooldown was completed (§4.3). Accepted from 80% of the duration on.
+    /// Safe to repeat: a cooldown that is already released answers with its original result, so a
+    /// client that lost the first reply learns the outcome from the retry.
+    public async Task<CooldownReleasePayload> ConfirmCooldownCompliance(Guid cooldownId)
+    {
+        var confirmation = await cooldowns.ConfirmComplianceAsync(UserId, cooldownId, Context.ConnectionAborted);
+
+        return confirmation.Status switch
+        {
+            CooldownConfirmationStatus.NotFound => throw new HubException("COOLDOWN_NOT_FOUND"),
+            CooldownConfirmationStatus.TooEarly => throw new HubException("COOLDOWN_NOT_READY"),
+            _ => confirmation.Payload!,
+        };
+    }
 }

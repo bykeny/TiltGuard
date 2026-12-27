@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TiltGuard.Domain;
 using TiltGuard.Infrastructure;
 
@@ -34,40 +35,52 @@ public sealed record TiltAssessment
 
 public interface ITiltCalculationEngine
 {
-    Task<TiltAssessment> AssessPlayerStateAsync(Guid userId, CancellationToken ct);
+    // Assesses the player as of the moment `match` was logged. Later matches, cooldowns and
+    // releases are excluded, so assessing the same match again gives the same answer - which is
+    // what lets a retried log request return its original evaluation.
+    Task<TiltAssessment> AssessAsync(MatchLog match, CancellationToken ct);
 }
 
 // Registered Scoped (not the Singleton the spec's architecture diagram calls for in §1.1/§5.5):
-// this class injects TiltGuardDbContext directly to fetch its own window given just a userId,
-// per the exact signature requested for this phase. A Scoped EF DbContext cannot safely be
-// injected into a Singleton service (captive dependency / DI validation failure), so Scoped is
-// the correct lifetime for this shape. If a future phase wants the Singleton-math /
-// Scoped-repository split from the spec, the pure math below (Evaluate) can be lifted into a
-// separate stateless class unchanged - it takes no dependencies itself.
-public sealed class TiltCalculationEngine(TiltGuardDbContext db) : ITiltCalculationEngine
+// this class injects TiltGuardDbContext directly to fetch its own window, and a Scoped EF
+// DbContext cannot safely be injected into a Singleton (captive dependency). The math below is
+// static and takes no dependencies, so it stays unit-testable on its own.
+public sealed class TiltCalculationEngine(TiltGuardDbContext db, IOptions<TiltEngineOptions> options)
+    : ITiltCalculationEngine
 {
-    private const int WindowSize = 5;
+    private readonly TiltEngineOptions _o = options.Value;
 
-    // Recency weights, newest-first; must sum to 1 for a full 5-match window (§5.2).
-    private static readonly double[] BaseRecencyWeights = [0.35, 0.25, 0.20, 0.12, 0.08];
-
-    // Progressive loss-streak curve indexed by streak length 0..5 (§5.2 Factor 1).
-    private static readonly double[] StreakCurve = [0.00, 0.10, 0.35, 0.70, 0.90, 1.00];
-
-    public async Task<TiltAssessment> AssessPlayerStateAsync(Guid userId, CancellationToken ct)
+    public async Task<TiltAssessment> AssessAsync(MatchLog match, CancellationToken ct)
     {
+        // A finished cooldown wipes the slate: the losses that caused it must not cause the next
+        // one too. Null when the player has never been released from a cooldown.
+        var lastRelease = await db.Cooldowns.AsNoTracking()
+            .Where(c => c.Match.UserId == match.UserId && c.ReleasedAt < match.LoggedAt)
+            .MaxAsync(c => c.ReleasedAt, ct);
+
         var window = await db.MatchLogs.AsNoTracking()
-            .Where(m => m.UserId == userId)
+            .Where(m => m.UserId == match.UserId
+                     && m.LoggedAt <= match.LoggedAt
+                     && (lastRelease == null || m.LoggedAt > lastRelease))
             .OrderByDescending(m => m.LoggedAt)
-            .Take(WindowSize)
+            .Take(_o.WindowSize)
             .Select(m => new MatchWindowEntry(m.MatchOutcome, m.PerformanceScore, m.PreMatchTiltLevel, m.PostMatchTiltLevel))
             .ToListAsync(ct);
 
-        return Evaluate(window);
+        var assessment = Evaluate(window, _o);
+        if (assessment.RiskFlag is not (RiskFlag.Critical or RiskFlag.LockRequired))
+            return assessment;
+
+        var usedStrategies = await db.Cooldowns.AsNoTracking()
+            .Where(c => c.Match.SessionId == match.SessionId && c.Match.LoggedAt < match.LoggedAt)
+            .Select(c => c.StrategyType)
+            .ToListAsync(ct);
+
+        return assessment with { RecommendedCooldown = PrescribeCooldown(assessment, usedStrategies, _o) };
     }
 
     // Pure, stateless, unit-testable - no I/O. window is newest -> oldest, matching §5.1.
-    internal static TiltAssessment Evaluate(IReadOnlyList<MatchWindowEntry> window)
+    internal static TiltAssessment Evaluate(IReadOnlyList<MatchWindowEntry> window, TiltEngineOptions o)
     {
         var n = window.Count;
 
@@ -83,21 +96,20 @@ public sealed class TiltCalculationEngine(TiltGuardDbContext db) : ITiltCalculat
                 RollingWinRate = 0,
                 AvgPostMatchTilt = 0,
                 RequiresCooldown = false,
-                RecommendedCooldown = null,
             };
         }
 
-        // ---- Factor 1: progressive loss streak (weight 0.35) ----
+        // ---- Factor 1: progressive loss streak ----
         var streak = 0;
         foreach (var m in window)
         {
             if (m.Outcome == MatchOutcome.Loss) streak++;
             else break;
         }
-        var streakNorm = StreakCurve[Math.Min(streak, 5)];
+        var streakNorm = o.StreakCurve[Math.Min(streak, o.StreakCurve.Length - 1)];
 
-        // ---- Factors 2 & 3: tilt trajectory (0.30) and absolute tilt level (0.20) ----
-        var rw = Renormalize(BaseRecencyWeights, n);
+        // ---- Factors 2 & 3: tilt trajectory and absolute tilt level ----
+        var rw = Renormalize(o.RecencyWeights, n);
         var trajectorySum = 0.0;
         var absoluteNorm = 0.0;
         for (var i = 0; i < n; i++)
@@ -108,33 +120,32 @@ public sealed class TiltCalculationEngine(TiltGuardDbContext db) : ITiltCalculat
         }
         var trajectoryNorm = trajectorySum / 4.0; // 4 = max possible delta (5-1)
 
-        // ---- Factor 4: performance decay slope (weight 0.15) ----
+        // ---- Factor 4: performance decay slope ----
         var oldestToNewestPerf = window.Reverse().Select(m => (double)m.PerformanceScore).ToList();
         var slope = LeastSquaresSlope(oldestToNewestPerf);
-        var decayNorm = Math.Clamp(-slope / 8.0, 0.0, 1.0);
+        var decayNorm = Math.Clamp(-slope / o.PerfDecaySaturation, 0.0, 1.0);
 
         // ---- Composite ----
-        var t = 0.35 * streakNorm + 0.30 * trajectoryNorm + 0.20 * absoluteNorm + 0.15 * decayNorm;
+        var t = o.StreakWeight * streakNorm
+              + o.TrajectoryWeight * trajectoryNorm
+              + o.AbsoluteWeight * absoluteNorm
+              + o.DecayWeight * decayNorm;
 
         // ---- Hard override rules (evaluated AFTER the composite; unconditional) ----
         var overrideA = streak >= 3 && window.Take(3).Count(m => m.PostTilt >= 4) >= 2;
         var overrideB = window[0].PostTilt == 5 && (window[0].PostTilt - window[0].PreTilt) >= 2;
-        if (overrideA || overrideB) t = Math.Max(t, 0.85);
+        if (overrideA || overrideB) t = Math.Max(t, o.LockThreshold);
 
-        // Cold start: never lock a brand-new user off fewer than 3 data points (§5.4).
-        if (n < 3) t = Math.Min(t, 0.64);
+        // Cold start: never lock off too few data points (§5.4). Also what keeps the first matches
+        // after a cooldown from locking again.
+        if (n < o.ColdStartMatches) t = Math.Min(t, o.ColdStartCap);
 
         t = Math.Round(Math.Clamp(t, 0, 1), 2);
 
-        var flag = t switch
-        {
-            >= 0.85 => RiskFlag.LockRequired,
-            >= 0.65 => RiskFlag.Critical,
-            >= 0.40 => RiskFlag.Elevated,
-            _ => RiskFlag.Stable,
-        };
-
-        var recommended = PrescribeCooldown(flag, streak);
+        var flag = t >= o.LockThreshold ? RiskFlag.LockRequired
+            : t >= o.CriticalThreshold ? RiskFlag.Critical
+            : t >= o.ElevatedThreshold ? RiskFlag.Elevated
+            : RiskFlag.Stable;
 
         return new TiltAssessment
         {
@@ -146,22 +157,30 @@ public sealed class TiltCalculationEngine(TiltGuardDbContext db) : ITiltCalculat
             RollingWinRate = Math.Round(window.Count(m => m.Outcome == MatchOutcome.Win) / (double)n, 2),
             AvgPostMatchTilt = Math.Round(window.Average(m => m.PostTilt), 2),
             RequiresCooldown = flag == RiskFlag.LockRequired,
-            RecommendedCooldown = recommended,
         };
     }
 
-    // §5.3. Strategy rotation (least-used-in-session) is simplified to a fixed Breathing
-    // default for this phase - see TODO in SessionService for the full rotation.
-    private static RecommendedCooldown? PrescribeCooldown(RiskFlag flag, int streak)
+    // §5.3. usedStrategies: every cooldown already served this session, one entry each.
+    internal static RecommendedCooldown PrescribeCooldown(
+        TiltAssessment assessment, IReadOnlyCollection<StrategyType> usedStrategies, TiltEngineOptions o)
     {
-        if (flag is RiskFlag.Stable or RiskFlag.Elevated) return null;
+        var scaled = o.BaseCooldownSeconds
+            + (assessment.TiltCoefficient - o.CriticalThreshold) * o.CooldownSecondsPerPoint;
+        var duration = o.CooldownDurationOverrideSeconds
+            ?? Math.Clamp((int)Math.Round(scaled), o.MinCooldownSeconds, o.MaxCooldownSeconds);
 
-        var mandatory = flag == RiskFlag.LockRequired;
+        // Least used this session, so the coaching doesn't become wallpaper. MinBy keeps the first
+        // of equals, which makes this array the spec's tie-break order.
+        StrategyType[] rotation = [StrategyType.Breathing, StrategyType.Stretching, StrategyType.Hydration];
+        var strategy = assessment.ConsecutiveLosses >= o.BreathingStreak
+            ? StrategyType.Breathing
+            : rotation.MinBy(candidate => usedStrategies.Count(used => used == candidate));
+
         return new RecommendedCooldown
         {
-            StrategyType = StrategyType.Breathing,
-            DurationSeconds = 900,
-            IsMandatory = mandatory,
+            StrategyType = strategy,
+            DurationSeconds = duration,
+            IsMandatory = assessment.RequiresCooldown,
         };
     }
 

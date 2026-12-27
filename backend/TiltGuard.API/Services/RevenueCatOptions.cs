@@ -13,4 +13,8 @@ public sealed class RevenueCatOptions
 
     // The entitlement identifier RevenueCat grants for a paid subscription (§6.1).
     public string EntitlementId { get; init; } = "tiltguard_pro";
+
+    // Sandbox purchases cost nothing, so honouring them in production hands out Pro for free.
+    // Turn on only where test purchases are supposed to work.
+    public bool AllowSandboxEvents { get; init; }
 }

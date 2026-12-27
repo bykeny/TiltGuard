@@ -127,6 +127,10 @@ namespace TiltGuard.API.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<Guid?>("ClientMatchId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("client_match_id");
+
                     b.Property<DateTimeOffset>("LoggedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("logged_at");
@@ -158,6 +162,11 @@ namespace TiltGuard.API.Migrations
 
                     b.HasKey("Id")
                         .HasName("pk_match_logs");
+
+                    b.HasIndex("SessionId", "ClientMatchId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_match_logs_session_client_match")
+                        .HasFilter("client_match_id IS NOT NULL");
 
                     b.HasIndex("SessionId", "LoggedAt")
                         .IsDescending(false, true)
@@ -239,8 +248,13 @@ namespace TiltGuard.API.Migrations
                         .HasColumnName("refresh_token_expiry");
 
                     b.Property<string>("RevenueCatAppUserId")
-                        .HasColumnType("text")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
                         .HasColumnName("revenuecat_app_user_id");
+
+                    b.Property<DateTimeOffset?>("RevenueCatLastEventAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("revenuecat_last_event_at");
 
                     b.Property<uint>("Version")
                         .IsConcurrencyToken()
@@ -295,6 +309,13 @@ namespace TiltGuard.API.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_match_logs_sessions_session_id");
+
+                    b.HasOne("TiltGuard.Domain.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_match_logs_users_user_id");
 
                     b.Navigation("Session");
                 });
